@@ -76,7 +76,9 @@ sources, check results, research notes, what you attached to messages) is under 
 it in your browser, the agent's own browser can see the app as you do, so Polish the look and
 the checks work on the pages behind the sign-in and not on the sign-in screen. The project's
 menu has the switch, "Let the agent use my sign-in": on for apps made in the studio, off for an
-app you attached, and not offered on a shared studio. The studio keeps your session in memory
+app you attached. On a shared studio it is each person's own switch, off until you tick it, and the
+agent then sees the app as you only in requests you start. What it sees there appears in the
+project's chat, which everyone in the project can read. The studio keeps your session in memory
 only, never in a file or in what the agent is told, and only the cookies that app itself set.
 While it is on, anything the agent clicks in the app it clicks as you.
 

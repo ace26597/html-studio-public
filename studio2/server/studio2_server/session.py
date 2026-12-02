@@ -39,10 +39,89 @@ NAMES_FILE = "app-cookies.json"
 SEEDED = "__studio2_seeded"           # sessionStorage: the person's entries were set in this tab
 LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 ACCESS_COOKIE = "studio2_access"      # access.COOKIE: the studio's own, never the app's
+GATE_COOKIE = "CF_Authorization"      # the gate's own cookie: never the app's either
+GATE_HEADER = "cf-access-jwt-assertion"   # the gate's header when none is configured (access.Gate)
+NOT_THE_APPS = (ACCESS_COOKIE, GATE_COOKIE)
+PEOPLE_LIMIT = 50                     # people with the option on, per project, on a shared studio
 PAGE_LOADS = (b"document", b"iframe", b"frame")
 SITES = (b"same-origin", b"same-site", b"none")
 HOPS = 10                             # redirects followed for one sub-resource
+LOCAL_NETWORK = "local-network-access"  # the browser's permission to reach this machine and its network
 DROPPED = ("content-length", "content-encoding", "transfer-encoding", "connection")
+
+
+@dataclass(frozen=True)
+class Whom:
+    """Whom a look is made for, or whose browser a page load comes from (CONTRACT.md, "On a shared
+    studio: each person's own"). `email` is the one the gate signed the request in with, "" when
+    none. A studio that is not shared has one person, so there every Whom is that person; on a
+    shared one an empty email is nobody. Code that has no Whom passes None: nobody."""
+    email: str = ""
+
+
+def whom_of(scope) -> Whom:
+    """The person a request to the studio or to a project page comes from (access.AccessGuard sets
+    `gate_email` only when the gate's signed token was checked)."""
+    return Whom(str((scope.get("state") or {}).get("gate_email") or ""))
+
+
+CONSENT_FILE = "signed-in-people.json"
+
+
+class Consent:
+    """Who has the option on, per project, on a shared studio (CONTRACT.md, "On a shared studio:
+    each person's own"). Kept by the studio in one file in its data folder, outside every project's
+    folder, so a project's agent cannot switch a person's option on by editing its own files (the
+    shell guard treats the data folder as the studio's own records). Read once at start: an edit
+    of the file while the studio runs switches nothing. `path` None: in memory only (tests)."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self._people: dict[str, list[str]] = {}
+        try:
+            given = json.loads(path.read_text("utf-8")) if path and path.is_file() else {}
+        except (OSError, ValueError):
+            given = {}
+        if isinstance(given, dict):
+            for project_id, emails in given.items():
+                if isinstance(project_id, str) and isinstance(emails, list):
+                    self._people[project_id] = [e.strip().lower() for e in emails if isinstance(e, str) and e.strip()]
+
+    def people(self, project_id: str | None) -> list[str]:
+        return list(self._people.get(project_id or "", []))
+
+    def set(self, project_id: str, emails: list[str]) -> None:
+        """Raises OSError when the file cannot be written, and then nothing has changed: what the
+        person was told (an error) and what the studio goes by stay the same."""
+        before = self._people.get(project_id)
+        if emails:
+            self._people[project_id] = list(emails)
+        else:
+            self._people.pop(project_id, None)
+        try:
+            self._write()
+        except OSError:
+            if before is None:
+                self._people.pop(project_id, None)
+            else:
+                self._people[project_id] = before
+            raise
+
+    def drop(self, project_id: str) -> None:
+        if self._people.pop(project_id, None) is not None:
+            self._write()
+
+    def _write(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        # Readable by the studio's user only, and replaced whole: never a half-written list.
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(self._people, out, indent=1)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, self.path)
 
 
 class ReportRefused(ValueError):
@@ -125,7 +204,7 @@ def parse_cookies(header: str) -> list[tuple[str, str]]:
     for part in header.split(";"):
         name, sep, value = part.strip().partition("=")
         name = name.strip()
-        if not sep or not name or name == ACCESS_COOKIE or name in out:
+        if not sep or not name or name in NOT_THE_APPS or name in out:
             continue
         if any(c in name for c in " \t\r\n,;=") or any(c in value for c in "\r\n;"):
             continue
@@ -134,8 +213,10 @@ def parse_cookies(header: str) -> list[tuple[str, str]]:
 
 
 def without_access_cookie(header: bytes) -> bytes:
-    """A Cookie header without the studio's own access cookie (it is never an app's to see)."""
-    parts = [p for p in header.split(b";") if p.strip().partition(b"=")[0].strip() != ACCESS_COOKIE.encode()]
+    """A Cookie header without the studio's own access cookie and the gate's (neither is ever an
+    app's to see: with them the app could ask the studio as the person who opened the page)."""
+    own = {name.encode() for name in NOT_THE_APPS}
+    parts = [p for p in header.split(b";") if p.strip().partition(b"=")[0].strip() not in own]
     return b";".join(parts).strip()
 
 
@@ -213,29 +294,50 @@ def loopback(url: str) -> tuple[str, int] | None:
 class Sessions:
     def __init__(self, shared: Callable[[], bool], project: Callable[[str], dict | None],
                  on_port: Callable[[int], str | None], folder: Callable[[str], Path] | None = None,
-                 own_names: Callable[[], frozenset] | None = None):
+                 own_names: Callable[[], frozenset] | None = None, consent: Consent | None = None):
         self._shared = shared            # → is this a shared studio
         self._project = project          # project id → its record, or None
         self._on_port = on_port          # page port → project id, or None
         self._folder = folder            # project id → its folder (the cookie names are kept there)
         self._own_names = own_names or (lambda: frozenset())   # names and addresses this studio answers on
         self.secret = secrets.token_urlsafe(24)
-        self._person: dict[str, Snapshot] = {}
-        self._seen: set[str] = set()     # the person's browser sent something while it was not allowed
+        self.consent = consent or Consent()   # who has the option on, on a shared studio
+        # Keyed by (project id, person): "" is the one person of a studio that is not shared, a
+        # lower-case email on a shared one. Nothing is ever kept for nobody.
+        self._person: dict[tuple[str, str], Snapshot] = {}
+        self._seen: set[tuple[str, str]] = set()   # the person's browser sent something while it was not allowed
         self._kept: dict[str, Kept] = {}
         self._names: dict[str, dict] = {}         # project id → {cookie name → attributes}
         self._generation: dict[str, int] = {}     # bumped when what is kept for a project is forgotten
 
     # -- the setting ------------------------------------------------------------------------
-    def allowed(self, project: dict | None) -> bool:
-        """The effective setting for a project (CONTRACT.md, "The setting")."""
-        if project is None or self._shared():
+    def key(self, whom: Whom | None) -> str | None:
+        """The person whom stands for, or None for nobody. Only a Whom counts: anything else
+        (None, a forgotten argument) is nobody."""
+        if not isinstance(whom, Whom):
+            return None
+        if not self._shared():
+            return ""
+        return whom.email.strip().lower() or None
+
+    def allowed(self, project: dict | None, whom: Whom | None = None) -> bool:
+        """The effective setting for a project (CONTRACT.md, "The setting"): on a shared studio,
+        that of the person `whom` stands for (nobody: off)."""
+        if project is None:
             return False
+        if self._shared():
+            key = self.key(whom)
+            return key is not None and key in self.consent.people(project.get("id"))
         value = project.get("signed_in_looks")
         return value if isinstance(value, bool) else not project.get("attach")
 
-    def _allowed(self, project_id: str) -> bool:
-        return self.allowed(self._project(project_id))
+    def _allowed(self, project_id: str, key: str | None) -> bool:
+        if key is None:
+            return False
+        project = self._project(project_id)
+        if self._shared():
+            return project is not None and key in self.consent.people(project_id)
+        return self.allowed(project)
 
     # -- the cookies the project's app sets: names and attributes only ------------------------
     def names(self, project_id: str) -> dict:
@@ -257,11 +359,12 @@ class Sessions:
         if not values:
             return
         names, changed = self.names(project_id), False
-        person = self._person.get(project_id)
+        key = self.key(whom_of(scope))
+        person = self._person.get((project_id, key)) if key is not None else None
         from_person = not self.from_studio_browser(dict(scope.get("headers") or []))
         for value in values:
             parsed = set_cookie_attributes(value, scope.get("path") or "/")
-            if parsed is None or parsed[0] == ACCESS_COOKIE:
+            if parsed is None or parsed[0] in NOT_THE_APPS:
                 continue
             name, attrs, deletes = parsed
             if names.get(name) != attrs and (name in names or len(names) < NAMES_LIMIT):
@@ -288,26 +391,29 @@ class Sessions:
         return given is not None and hmac.compare_digest(given, self.secret.encode())
 
     def note_request(self, project_id: str, scope) -> None:
-        """A page load from the person's browser: take its cookies."""
+        """A page load from the person's browser: take its cookies. On a shared studio it is the
+        person the gate signed this very request in with, and nobody without one."""
         headers = dict(scope.get("headers") or [])
         if (headers.get(b"sec-fetch-dest") not in PAGE_LOADS or headers.get(b"sec-fetch-site") not in SITES
                 or scope.get("method") not in ("GET", "HEAD") or self.from_studio_browser(headers)):
             return
-        self._take_cookies(project_id, headers.get(b"cookie", b""), scope.get("path") or "/")
+        key = self.key(whom_of(scope))
+        if key is not None:
+            self._take_cookies(project_id, key, headers.get(b"cookie", b""), scope.get("path") or "/")
 
-    def _take_cookies(self, project_id: str, raw: bytes, path: str) -> None:
+    def _take_cookies(self, project_id: str, key: str, raw: bytes, path: str) -> None:
         """Merge (CONTRACT.md, "What is kept, and where"): a cookie the app set is updated when the
         request carries it, dropped when the request's path is one it covers and the request does
         not carry it, and otherwise left as it was. Cookies the app never set are not kept."""
         if len(raw) > COOKIE_LIMIT:
             return                                   # not kept; what was kept before stays
         given = parse_cookies(raw.decode("latin-1"))
-        if not self._allowed(project_id):
+        if not self._allowed(project_id, key):
             if given:
-                self._seen.add(project_id)
+                self._seen.add((project_id, key))
             return
         names = self.names(project_id)
-        snapshot = self._person.setdefault(project_id, Snapshot())
+        snapshot = self._person.setdefault((project_id, key), Snapshot())
         carried = dict(given)
         current = dict(snapshot.cookies)
         for name, attrs in names.items():
@@ -343,49 +449,73 @@ class Sessions:
             if not isinstance(given, dict):
                 raise ReportRefused(400, "Send a JSON object.")
             local, session = _pairs(given.get("local")), _pairs(given.get("session"))
-        self._take_cookies(project_id, headers.get(b"cookie", b""), REPORT_PATH)
-        if not self._allowed(project_id):
+        key = self.key(whom_of(scope))
+        if key is None:
+            return                                   # nobody signed this request in: nothing is kept
+        self._take_cookies(project_id, key, headers.get(b"cookie", b""), REPORT_PATH)
+        if not self._allowed(project_id, key):
             if local or session:
-                self._seen.add(project_id)
+                self._seen.add((project_id, key))
             return
-        snapshot = self._person.setdefault(project_id, Snapshot())
+        snapshot = self._person.setdefault((project_id, key), Snapshot())
         snapshot.local, snapshot.session, snapshot.too_large = local, session, too_large
 
     # -- forgetting -------------------------------------------------------------------------
     def _bump(self, project_id: str) -> None:
         self._generation[project_id] = self._generation.get(project_id, 0) + 1
 
-    def forget_person(self, project_id: str) -> None:
-        """The option was switched off: what was kept of the person's browser goes at once."""
-        self._bump(project_id)
-        if self._person.pop(project_id, None):
-            self._seen.add(project_id)
+    def forget_person(self, project_id: str, whom: Whom | None) -> None:
+        """The option was switched off: what was kept of that person's browser goes at once (only
+        theirs)."""
+        key = self.key(whom)
+        if key is None:
+            return
+        # No generation bump: that guards the agent's own kept sign-in (3), which this does not
+        # touch, and a look carrying this person's sign-in never keeps anything.
+        if self._person.pop((project_id, key), None):
+            self._seen.add((project_id, key))
+
+    def switched_on(self, project_id: str, whom: Whom | None) -> None:
+        """The option was switched on: what was noted while it was off is no longer true."""
+        key = self.key(whom)
+        if key is not None:
+            self._seen.discard((project_id, key))
 
     def forget(self, project_id: str) -> None:
+        """The project is deleted: everyone's goes, and who had the option on."""
+        self.consent.drop(project_id)
         self._bump(project_id)
-        self._person.pop(project_id, None)
+        for held in [k for k in self._person if k[0] == project_id]:
+            self._person.pop(held, None)
+        self._seen = {k for k in self._seen if k[0] != project_id}
         self._kept.pop(project_id, None)
         self._names.pop(project_id, None)
-        self._seen.discard(project_id)
 
     def clear(self) -> None:
-        for project_id in {*self._person, *self._kept, *self._seen}:
+        for project_id in {*(k[0] for k in self._person), *self._kept, *(k[0] for k in self._seen)}:
             self._bump(project_id)
         self._person.clear()
         self._kept.clear()
         self._seen.clear()
         self._names.clear()
 
-    def holds(self, project_id: str) -> dict:
-        """For tests and the facts: whether anything is kept (never what)."""
-        person = self._person.get(project_id)
+    def holds(self, project_id: str, whom: Whom | None = Whom()) -> dict:
+        """For tests: whether anything is kept for this person (never what). The default is the one
+        person of a studio that is not shared."""
+        key = self.key(whom)
+        person = self._person.get((project_id, key)) if key is not None else None
         return {"person": bool(person and not person.empty()), "kept": project_id in self._kept,
-                "seen": project_id in self._seen}
+                "seen": key is not None and (project_id, key) in self._seen}
+
+    def anyone(self, project_id: str) -> bool:
+        """For tests: whether anything of anyone's browser is kept for this project."""
+        return any(k[0] == project_id and not v.empty() for k, v in self._person.items())
 
     # -- what a context starts with -----------------------------------------------------------
-    def plan(self, url: str | None) -> Plan:
+    def plan(self, url: str | None, whom: Whom | None = None) -> Plan:
         """What a context opened for `url` starts with. Only a project's own loopback address gets
-        anything; None gets nothing."""
+        anything; None gets nothing. Only the person `whom` stands for can be signed in, and only
+        while they have the option on: without a Whom, nobody's sign-in (fail closed)."""
         parts = urlsplit(url or "")
         if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port:
             return Plan()
@@ -394,9 +524,9 @@ class Sessions:
             return Plan()
         plan = Plan(project_id=project_id, origin=f"http://127.0.0.1:{parts.port}",
                     generation=self._generation.get(project_id, 0), names=dict(self.names(project_id)))
-        project = self._project(project_id)
-        person = self._person.get(project_id)
-        allowed = self.allowed(project)
+        key = self.key(whom)
+        person = self._person.get((project_id, key)) if key is not None else None
+        allowed = self._allowed(project_id, key)
         if allowed and person is not None and not person.empty():
             plan.person = person
             if person.too_large:
@@ -412,11 +542,20 @@ class Sessions:
                          "set (set by the page's script, or by another app on the same host name); the studio does "
                          "not carry those, so this look is not signed in as the person. If the page asks to sign "
                          "in, say so to the person. Do not guess or make up credentials.")
-        elif project_id in self._seen or (person is not None and not person.empty()):
+        elif allowed and self._shared():
+            # On, but nothing of their browser here yet (switched on since, or the studio restarted).
+            plan.note = ("The person who started this request has switched on “%s” for this project, but the "
+                         "studio has not seen their browser on this app since it was switched on or since the "
+                         "studio started, so this look is not signed in as them. If the page asks to sign in, ask "
+                         "them to open or reload the app in the studio, signed in. Do not guess or make up "
+                         "credentials." % SETTING)
+        elif key is not None and ((project_id, key) in self._seen or (person is not None and not person.empty())):
             if self._shared():
-                plan.note = ("The person's browser has a session for this app, but this studio is shared, so a "
-                             "person's sign-in is never used in looks. Do not guess or make up credentials to get "
-                             "past a sign-in; use only ones the person gives you.")
+                plan.note = (f"The browser of the person who started this request has a session for this app, but "
+                             f"it was not used: they have not switched on “{SETTING}” for themselves in this "
+                             f"project. It is in {WHERE}; ask them to switch it on if you need to see the app signed "
+                             "in. Do not guess or make up credentials to get past a sign-in; use only ones the "
+                             "person gives you.")
             else:
                 plan.note = (f"The person's browser has a session for this app (cookies or stored data), but it was "
                              f"not used: the option “{SETTING}” is off for this project. It is in {WHERE}; ask the "
@@ -470,6 +609,15 @@ class Sessions:
         async def refuse(socket):
             await socket.close(code=1008, reason="The studio's browser opens sockets only to the project's own page.")
         await context.route_web_socket(lambda url: where(url, own) not in ("outside", "own"), refuse)
+        if plan.origin:
+            # The studio gives the page its answers (above), so the browser no longer knows the page
+            # came from this machine, takes it for one from the internet and refuses what it still
+            # opens itself: its own WebSocket and event stream. A dev server's page waits on that
+            # socket before it draws anything. The permission is for this one origin.
+            try:
+                await context.grant_permissions([LOCAL_NETWORK], origin=plan.origin)
+            except Exception:  # noqa: BLE001 - a browser without the permission has no such check
+                log.debug("the studio's browser has no local-network permission to give")
         items = plan.session_items()
         if items and plan.origin:
             await context.add_init_script(
@@ -478,9 +626,10 @@ class Sessions:
                 " s.setItem(%s, '1'); } catch (e) {} })();"
                 % (json.dumps(plan.origin), json.dumps(SEEDED), json.dumps([list(i) for i in items]), json.dumps(SEEDED)))
 
-    async def open(self, browser, url: str | None, **options):
-        """→ (context, plan): a new context for `url` with what it should start with (None: nothing)."""
-        plan = self.plan(url)
+    async def open(self, browser, url: str | None, whom: Whom | None = None, **options):
+        """→ (context, plan): a new context for `url` with what it should start with (None: nothing),
+        signed in at most as `whom` (None: nobody)."""
+        plan = self.plan(url, whom)
         state = plan.storage_state()
         context = await browser.new_context(**options, **({"storage_state": state} if state else {}))
         try:

@@ -59,6 +59,13 @@
     if (document.visibilityState === "hidden") report(true, true);
   });
   window.addEventListener("pagehide", function () { report(true, true); });
+  // The studio asks for a report at once when the person switches "Let the agent use my sign-in"
+  // on, so their next look is signed in without waiting. Only from the studio (the parent window).
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (window.parent === window || event.source !== window.parent || !data || data.source !== "studio-shell") return;
+    if (data.type === "report-session") report(true);
+  });
 })();
 
 (function () {

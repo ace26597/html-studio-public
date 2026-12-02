@@ -668,6 +668,9 @@ export function ProjectPage({ id, health, navigate, theme, onToggleTheme }: Proj
       api.patchProject(id, { signed_in_looks: on }).then(
         (updated) => {
           setProject(updated);
+          // The open page reports its storage (and its request carries the cookies) at once, so the
+          // next look is signed in without waiting for the page to be loaded again.
+          if (on) preview.current?.send({ type: "report-session" });
           toast({
             message: on ? "The agent now sees this app signed in as you" : "The agent no longer uses your sign-in",
             kind: "success",
@@ -1065,7 +1068,7 @@ export function ProjectPage({ id, health, navigate, theme, onToggleTheme }: Proj
       icon: theme === "dark" ? "sun" : "moon",
       onSelect: onToggleTheme,
     },
-    ...signedInEntries(project, Boolean(health.shared), setSignedInLooks),
+    ...signedInEntries(project, health, setSignedInLooks),
   ];
 
   const status = needsYou ? "Waiting for you" : running ? "Working" : stream === "reconnecting" ? "Reconnecting" : "";
@@ -1365,7 +1368,7 @@ export function ProjectPage({ id, health, navigate, theme, onToggleTheme }: Proj
                 icon: "download",
                 onSelect: () => setExportOpen(true),
               },
-              ...signedInEntries(project, Boolean(health.shared), setSignedInLooks),
+              ...signedInEntries(project, health, setSignedInLooks),
             ]}
             trigger={(props) => (
               <button type="button" className="icon-btn" aria-label="More" data-tip="More" data-tip-align="end" {...props}>

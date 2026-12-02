@@ -22,6 +22,7 @@ from .costs import (AGENT_PRICED, GATEWAY_KIND, SELF_PRICED, add_counts, per_tur
                     turn_models)
 from . import workspace as ws
 from .harness import TurnRequest, empty_usage
+from .session import Whom
 from .store import ProjectNotFound
 
 if TYPE_CHECKING:
@@ -168,6 +169,12 @@ class TurnRunner:
         self.planned: set[str] = set()              # turns in which a plan card was shown
         self.reminded: set[str] = set()             # turns whose first file change was held back for a plan
         self.by_owner: set[str] = set()             # turns a request of the studio's owner started
+        # turn id → the email the gate signed its starter in with ("" when none): whose app sign-in
+        # its looks may carry (session.py). Never in an event or anything the agent is told.
+        self.started_by: dict[str, str] = {}
+        # Turns in which someone other than the starter answered a question or allowed a card: their
+        # looks carry nobody's sign-in from then on, also when the starter switches the option on later.
+        self.steered: set[str] = set()
         self.asking: dict[str, dict[str, dict]] = {}    # turn id → question id → {future, questions}
         self.asked: dict[str, int] = {}             # turn id → how many times ask_person has asked in it
         self.no_more_asks: set[str] = set()         # turns in which the person skipped the questions
@@ -176,8 +183,9 @@ class TurnRunner:
     def start(self, project: dict, text: str, selection: dict | None,
               connection_id: str | None, model: str | None,
               attachments: list[str] | None = None, queued_id: str | None = None,
-              options: dict | None = None, owner: bool = False) -> str:
-        """Accept a turn. Synchronous on purpose: no await between the check and the claim."""
+              options: dict | None = None, owner: bool = False, person: str = "") -> str:
+        """Accept a turn. Synchronous on purpose: no await between the check and the claim.
+        `person`: the email the gate signed the request in with, "" when none."""
         studio, pid = self.studio, project["id"]
         if pid in studio.deleting:      # its folder is about to go to the trash
             raise ProjectNotFound(pid)
@@ -199,6 +207,7 @@ class TurnRunner:
         self.active[pid] = turn_id
         if owner:       # who started it, for what belongs to a shared studio's owner (save_skill)
             self.by_owner.add(turn_id)
+        self.started_by[turn_id] = person if isinstance(person, str) else ""
         if other:       # the project's remembered choice stays the project's
             studio.store.update(pid, running_turn=turn_id)
         else:
@@ -293,7 +302,7 @@ class TurnRunner:
     # -- queued follow-ups ------------------------------------------------------------------
     def enqueue(self, project: dict, text: str, selection: dict | None, connection_id: str | None,
                 model: str | None, attachments: list[str] | None = None, options: dict | None = None,
-                owner: bool = False) -> str:
+                owner: bool = False, person: str = "") -> str:
         pid = project["id"]
         if pid in self.studio.deleting:
             raise ProjectNotFound(pid)
@@ -306,7 +315,8 @@ class TurnRunner:
                 "options": effort.clean(options)}
         # Who sent it is kept beside the message, not in its event: a guest's stays a guest's when it runs,
         # and only a message the studio knows is the owner's runs as the owner's.
-        kept = {**item, "seq": self.queued_count, "owner": owner is True}
+        kept = {**item, "seq": self.queued_count, "owner": owner is True,
+                "person": person if isinstance(person, str) else ""}
         if self.exempt(owner):     # the owner's messages go before guests', each keeping its own order
             at = next((i for i, other in enumerate(waiting) if other.get("owner") is not True), len(waiting))
             waiting.insert(at, kept)
@@ -338,7 +348,7 @@ class TurnRunner:
             try:
                 self.start(self.studio.store.get(pid), item["text"], item["selection"], item["connection"],
                            item["model"], item["attachments"], item["queued_id"], item.get("options"),
-                           owner=item.get("owner") is True)
+                           owner=item.get("owner") is True, person=item.get("person") or "")
             except ProjectNotFound:
                 waiting.clear()
             except Exception:  # e.g. its connection was removed meanwhile
@@ -598,10 +608,10 @@ class TurnRunner:
             if self.tasks.get(pid) is me:
                 self.tasks.pop(pid, None)
             for held in (self.cancellable, self.late_stop, self.verified, self.no_more_asks, self.by_owner,
-                         self.planned, self.reminded):
+                         self.planned, self.reminded, self.steered):
                 held.discard(turn_id)
             for held in (self.harness_tasks, self.checked_pages, self.checked_files, self.reports, self.proposed,
-                         self.options, self.asked, self.waiting_since):
+                         self.options, self.asked, self.waiting_since, self.started_by):
                 held.pop(turn_id, None)
             for waiting in self.asking.pop(turn_id, {}).values():
                 if not waiting["future"].done():
@@ -684,7 +694,7 @@ class TurnRunner:
                                                  depth=options["depth"],
                                                  check_only=bool(options.get("check_only")))
             # The standing facts go in full only when this conversation has not had them as they are now.
-            standing, current = studio.project_facts(pid, prepared["picked"])
+            standing, current = studio.project_facts(pid, prepared["picked"], self.whom(pid, turn_id))
             facts_digest = hashlib.sha256(standing.encode("utf-8")).hexdigest()[:16]
             sent = project.get("facts_sent") or {}
             already = bool(project.get("session_id")) and sent == {"session_id": project.get("session_id"),
@@ -700,7 +710,7 @@ class TurnRunner:
                 context=studio.system_context(),
                 session_id=project.get("session_id"), connection=connection, model=model,
                 text=text, selection=selection, attachments=attachments,
-                approve=approve, studio_tool=lambda name, args: tools.call(studio, pid, name, args),
+                approve=approve, studio_tool=lambda name, args: tools.call(studio, pid, name, args, turn_id=turn_id),
                 plan_due=lambda: self.plan_due(turn_id),
                 reach=studio.reach(pid),
                 # A shared studio refuses what an agent may not reach for everyone but its owner.
@@ -866,12 +876,21 @@ class TurnRunner:
 
     LOOK_WAIT = 8.0         # how long an app may take to come back up before the look is skipped
 
+    def whom(self, project_id: str, turn_id: str | None) -> Whom | None:
+        """Whose sign-in a look made for this turn may carry: its starter's, while it is the project's
+        running turn and only its starter has steered it. Anything else (no turn, a turn that has
+        ended, a turn another person answered in) is nobody."""
+        if (not turn_id or self.active.get(project_id) != turn_id or turn_id not in self.started_by
+                or turn_id in self.steered):
+            return None
+        return Whom(self.started_by[turn_id])
+
     def _can_look(self) -> bool:
         """Whether "Polish the look" is worth offering: a browser to look with, and a real agent.
         Replaced in tests."""
         return not self.studio.settings.fake and self.studio.looker.reason() is None
 
-    async def _problems(self, pid: str) -> dict | None:
+    async def _problems(self, pid: str, whom: Whom | None = None) -> dict | None:
         """Open the project's page once in the studio's own browser → {errors, failed} (lists of
         short strings), or None when it cannot be looked at (no browser, the scripted agent, an app
         that is not up). Replaced in tests."""
@@ -887,7 +906,7 @@ class TurnRunner:
                 await asyncio.sleep(0.4)
         seen = await studio.looker.look(f"http://127.0.0.1:{project['port']}/", studio.store.dir(pid) / "looks",
                                         width=1280, height=800, full_page=False, wait_ms=1500,
-                                        tiles=False, layout=False)
+                                        tiles=False, layout=False, whom=whom)
         errors = [item["text"] for item in seen.get("console") or [] if item.get("level") in ("error", "exception")]
         failed = [f"{item.get('url')} ({item.get('status') or item.get('error') or 'failed'})"
                   for item in seen.get("failed_requests") or []]
@@ -897,7 +916,7 @@ class TurnRunner:
         """After a request that changed the project: the page's own errors, as one notice. → how many."""
         if not ((workspace / "index.html").is_file() or (workspace / "studio.json").is_file()):
             return 0
-        found = await self._problems(pid)
+        found = await self._problems(pid, whom=self.whom(pid, turn_id))
         if not found:
             return 0
         lines = [effort._cut(text, 160) for text in dict.fromkeys([*found["errors"], *found["failed"]])]

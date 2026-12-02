@@ -274,7 +274,7 @@ async def test_stop_while_a_request_is_finishing_stops_what_would_follow(client,
     reached, release = _hold_sync_app(studio, pid, monkeypatch)
     looked, shipped = [], []
 
-    async def problems(project_id):
+    async def problems(project_id, whom=None):
         looked.append(studio.turns.active.get(project_id))
         return None
     monkeypatch.setattr(studio.turns, "_problems", problems)

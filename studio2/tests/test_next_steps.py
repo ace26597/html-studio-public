@@ -208,7 +208,7 @@ def test_the_agent_is_told_how_to_suggest(studio, project):
 async def test_a_page_that_shows_errors_is_said_and_offered_first(client, studio, project):
     looked = []
 
-    async def problems(pid):
+    async def problems(pid, whom=None):
         looked.append(pid)
         return {"errors": ["Uncaught TypeError: chart is undefined", "Uncaught TypeError: chart is undefined"],
                 "failed": ["http://127.0.0.1:9/data/x.json (404)"]}
@@ -226,7 +226,7 @@ async def test_a_page_that_shows_errors_is_said_and_offered_first(client, studio
     await run_turn(client, studio, project["id"], "use skill charts")
     assert len(looked) == 1
 
-    async def clean(pid):
+    async def clean(pid, whom=None):
         return {"errors": [], "failed": []}
 
     studio.turns._problems = clean
@@ -235,7 +235,7 @@ async def test_a_page_that_shows_errors_is_said_and_offered_first(client, studio
 
 
 async def test_a_look_that_fails_or_cannot_be_taken_changes_nothing(client, studio, project):
-    async def broken(pid):
+    async def broken(pid, whom=None):
         raise RuntimeError("the browser went away")
 
     studio.turns._problems = broken

@@ -171,9 +171,11 @@ and type in the app as you. `PATCH /api/projects/{id} {signed_in_looks: bool}` s
 - Default when the record has no value: on, except for a project brought in from a folder
   (`attach` set: the person's real code, perhaps talking to real services), which is off until
   the person switches it on.
-- On a shared studio (`settings.shared`) it is always false, and `PATCH` with `true` is refused:
-  403 `not_for_shared`. Nothing of a person's browser is kept there at all.
-- Switching it off forgets what was kept of the person's browser for that project at once.
+- On a shared studio (`settings.shared`) the setting is each person's own, for each project, and
+  off until that person ticks it, whatever the kind of project ("On a shared studio: each
+  person's own", below). `signed_in_looks` in an answer is then the value for the person asking.
+- Switching it off forgets what was kept of the person's browser for that project at once (on a
+  shared studio: of that person's browser only).
 
 ## What is kept, and where
 
@@ -214,8 +216,8 @@ receives. The agent gets pictures and `signed_in`, never a value.
    that ends after its project was deleted, or after what was kept for it was forgotten, keeps
    nothing.
 
-While the option is off (or on a shared studio) none of 1 and 2 is kept; only the fact that the
-person's browser sent something for the project, so the agent can be told why it was not used.
+While the option is off none of 1 and 2 is kept; only the fact that the person's browser sent
+something for the project, so the agent can be told why it was not used.
 
 All values are cleared when the studio stops, when the project is deleted, and (1 and 2) when
 the option is switched off. A look already running when the option is switched off finishes as
@@ -228,6 +230,9 @@ framed in the studio or open in a tab of its own, but never in the studio's own 
 (`navigator.webdriver`): shortly after load, after in-page navigation, two seconds after a click
 or a form submit, when the tab is hidden or left, and every five seconds while it is visible and
 the storage changed (at least once a minute).
+It also reports at once on the shell → frame message `report-session` (no fields; taken only from
+the parent window with `source: "studio-shell"`, as every shell message), which the interface
+sends when the person switches the option on.
 
 `POST <project URL>/__studio/session`, `Content-Type: application/json`,
 `{"local": [[key, value], …], "session": [[key, value], …]}`. The preview server answers it
@@ -276,25 +281,122 @@ browser (which would follow a redirect itself, with the context's cookies and an
   off this machine without cookies or the header.
 - A `text/event-stream` request to the project's own origin (a stream cannot be held) is passed
   on unchanged, with the browser's cookies and no secret header.
+- Because the studio gives the page its answers, the browser no longer knows the page came from
+  this machine: it takes it for a page from the internet and would refuse what the page still
+  opens itself, its own WebSocket and its own event stream. A dev server's page waits on that
+  socket before it draws anything, so a look would show a spinner. The context therefore has the
+  browser's local-network permission for the project's own origin, and for no other origin: the
+  project's page reaches this machine and its network as it would in a person's browser, and an
+  outside page the studio's browser loads is given nothing.
+
+## On a shared studio: each person's own
+
+A shared studio has several people in one project, so nothing here is the project's: it is one
+person's, and it is used only in what that person asked for.
+
+- **A person** is the email the gate signed a request in with ("The owner of a shared studio"),
+  compared without regard to letter case. A request without one (made on the machine itself, or
+  let in by the studio's own access key) has no person: nothing of a browser is ever kept for
+  it, no look made for it carries a person's sign-in, and `PATCH` with `signed_in_looks: true`
+  from it is refused, 403 `not_for_shared`.
+- **The setting.** `PATCH /api/projects/{id} {signed_in_looks: bool}` sets it for the person
+  asking and nobody else. Who has it on is kept by the studio, not in the project: one file,
+  `signed-in-people.json` in the studio's data folder (outside every project's folder, a place
+  an agent's shell is refused or asked about as the studio's own records, "What an agent's shell
+  may not reach"), keyed by project id, lower-case emails, at most 50 a project (a further one is
+  refused, 409 `too_many_people`), written whole each time and readable by its owner only. The
+  studio reads it when it starts and never again, so editing the file while it runs switches
+  nothing; a `signed_in_people` key in a project's record is ignored. The refusal is that of the
+  rules for an agent's shell, not a wall: a program an agent writes and runs can still change the
+  file, and such a change would count from the studio's next start: a guest on a shared studio is not contained.
+  A project's entry goes when
+  the project is deleted. That list is never in an API answer, an event or anything the agent is
+  told. `signed_in_looks`
+  in `GET /api/projects`, `GET /api/projects/{id}` and the `PATCH` answer is the asking
+  person's value; in anything sent to everyone (an event) it is `false` on a shared studio, and
+  the interface there takes the value only from its own answers.
+- **What is kept** (1 and 2 of "What is kept, and where") is kept for each project and each
+  person. A page load or a report from the page is that of the person whose email the gate
+  signed that very request in with, and it is kept only while that person has the option on for
+  that project. The names of the cookies the app sets (0) stay the project's. Switching the
+  option on forgets that the person's browser was seen while it was off; until their browser
+  loads the app or reports again, a look for them is not signed in and its note says why (the
+  studio has not seen their browser on this app since the option was switched on, or since the
+  studio started: ask them to open or reload the app in the studio, signed in). The interface
+  asks the open page to report at once when the person switches it on (the shell's
+  `report-session` message to the bridge).
+- **A request remembers who started it**: the email, kept with the request also while it waits
+  in the queue, as `owner` is. Every look made for a request (`look_at_page` and what it does
+  with `actions`, the studio's own look after the request, the pictures of a drawing sent with
+  it, `render_image`, `render_video`, a check of the page) may carry only the sign-in of the
+  person who started that request, and only while they have the option on. A look route called
+  from the interface carries the caller's; a `GET` look only when its `Sec-Fetch-Site` is absent
+  or `same-origin` (a page on a sibling address can make the person's browser send a `GET`), and
+  otherwise nobody's. A look no person's request stands behind carries no
+  person's. Code that opens a page without saying for whom gets no person's sign-in.
+- **Never another person's.** With A's sign-in kept and nothing of B's, a look for B starts from
+  the agent's own kept sign-in, or from nothing, exactly as if A had none. Switching the option
+  off, or the project's deletion, forgets that person's (or everyone's) at once.
+- **Only the starter steers a request that carries their sign-in.** While the person who started
+  a request has the option on for that project, only that person (the same gate email) may answer
+  that request's cards: a question's answer (`POST …/questions/{id}` with answers; a skip stays
+  open to everyone) and "allow" on an approval card. Anyone else, a request without a person
+  included, is refused, 403 `not_your_request`: "Only the person who started this request can
+  answer it while it uses their sign-in." "Deny", a skip and Stop stay open to everyone. The
+  owner's rules stay on top of this ("The owner of a shared studio"): a card only the owner may
+  allow, in a request a guest started with the option on, can then be allowed by nobody; it can
+  be denied, and the request goes on without it. A new message to a running project is queued
+  as a request of its own (it does not reach the running one), so it needs no rule here.
+  And the other way round: once anyone but the starter has answered a question or allowed a
+  card in a request (which they may while the starter has the option off), no look of that
+  request carries the starter's sign-in any more, also when the starter switches the option on
+  before it ends. The starter's next request is their own again.
+- **What the agent sees as you is the project's.** The pictures and page text of a signed-in look,
+  and what the agent then says or writes about them, go into this project's chat, its events and
+  its files, which everyone in the project can read; what the browser holds (cookie and storage
+  values) does not. The studio does not filter what a signed-in look shows.
+- **The agent's own kept sign-in (3) stays the project's**, as before: it comes from credentials
+  someone gave in the project's chat, which everyone in the project can read.
+- `GET /api/health` gains `person` (boolean): the gate signed this request in with an email.
+  Always true on a studio that is not shared. The interface offers the option on a shared studio
+  only when it is true, and its note there says: "The agent sees this app signed in as you, in
+  requests you start, and can click and type in it as you. What it sees appears in this project's
+  chat, which everyone in the project can read."
+
+**The gate's token is never an app's to see** (on every studio). The preview proxy removes the
+gate's header (`Cf-Access-Jwt-Assertion`, or the one configured) and the gate's own cookie
+(`CF_Authorization`) from everything it passes to a project's app or serves a project with, over
+HTTP and over a WebSocket, as it removes `studio2_access`. A project's app is code written by
+whoever uses the project; with that token it could ask the studio as the person who opened the
+page, the owner included.
 
 ## What the agent is told
 
 A look's result gains `signed_in` (true when the person's sign-in was used), `kept_sign_in`
 (true when the agent's own kept one was used) and `sign_in_note` (null, or a sentence). The
 note is set when the person's browser has a session for this project that was not used, saying
-why (the option is off: its name and where it is, the project's menu; or the studio is shared)
-and that the agent must not guess or invent credentials to get past a sign-in; when the person's
+why (the option is off: its name and where it is, the project's menu) and that the agent must
+not guess or invent credentials to get past a sign-in; when the person's
 storage was too large to keep; and when the person's browser sent only cookies the project's app
 never set. The project facts say, next to `look_at_page`, whether
 looks carry the person's sign-in for this project, what to tell the person when the page asks to
 sign in, never to guess credentials, and that a sign-in done with `actions` lasts across looks.
+On a shared studio "the person" in all of this is the person who started the request, and the
+facts are written for that request: they never say anything about another person's sign-in.
 
 ## Not held
 
 The person allows it per project: with it on, the agent's looks and `actions` act in the app as
 the person. The agent writes the project's code, so it could make a page show or send what the
 browser holds; this keeps values out of what the studio hands the agent, it does not make the
-app's own page keep a secret from the agent. Cookies are copied without their own expiry (a
+app's own page keep a secret from the agent. On a shared studio the people in a project share
+its code, so a page one of them had the agent write runs in the others' browsers too, with
+their sign-in to that app: that is the project being shared, not something this section adds or
+can prevent. What a signed-in look shows (its pictures, the page's text, and what the agent says
+about them) is in the project's chat and files for everyone in the project, as everything in a
+shared project is; only the browser's values are kept out. What is kept lives in the studio's memory, so after the studio restarts a person
+loads the app once more before looks are signed in again; a request that waited in the queue
+runs with what is kept of its starter when it runs. Cookies are copied without their own expiry (a
 request header does not carry it). A sign-in held only in IndexedDB or in memory is not carried.
 A redirect that starts off this machine (an outside page the project's page navigated to) and
 comes back to a loopback address is followed by the browser itself; an event stream's redirect
@@ -330,7 +432,8 @@ included, because the studio could not tell them apart.
   from the Library page and through `save_skill` in a request the owner started (a request
   keeps who started it, also while it waits in the queue); **and run requests on the Claude
   plan** (below). Everything else stays as it is for everyone on a shared studio: the agent
-  never sees an app signed in, setup and model installs belong to the person at the machine,
+  sees an app signed in only as the person who started the request and switched that on for
+  themselves ("On a shared studio: each person's own"), setup and model installs belong to the person at the machine,
   the library's places are set in the config file.
 - **The Claude plan on a shared studio is the owner's alone.** A plan may not be offered to the
   people a tool is shared with, so on a shared studio it stays off for every request that is

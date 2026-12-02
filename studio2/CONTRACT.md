@@ -162,6 +162,7 @@ To add a section: put it in the area's file under `contract/`, then run
   - [What is kept, and where](contract/access.md#what-is-kept-and-where)
   - [The report from the page](contract/access.md#the-report-from-the-page)
   - [How the studio's browser uses it](contract/access.md#how-the-studios-browser-uses-it)
+  - [On a shared studio: each person's own](contract/access.md#on-a-shared-studio-each-persons-own)
   - [What the agent is told](contract/access.md#what-the-agent-is-told)
   - [Not held](contract/access.md#not-held)
 - [Files in the chat, and files shown as what they are](contract/interface.md#files-in-the-chat-and-files-shown-as-what-they-are)

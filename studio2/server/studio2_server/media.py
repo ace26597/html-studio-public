@@ -206,9 +206,10 @@ DECLARED_JS = """() => {
 }"""
 
 
-async def _open(looker, url: str, scale: int, console: list, failed: list):
-    """→ (context, page, what the page declares) with the page loaded, its clock held at zero, and ready."""
-    context = await looker.new_context(url, viewport={"width": 1920, "height": 1080}, device_scale_factor=scale)
+async def _open(looker, url: str, scale: int, console: list, failed: list, whom=None):
+    """→ (context, page, what the page declares) with the page loaded, its clock held at zero, and
+    ready; signed in at most as `whom` (session.Whom; None: nobody's sign-in)."""
+    context = await looker.new_context(url, whom, viewport={"width": 1920, "height": 1080}, device_scale_factor=scale)
     try:
         await context.add_init_script(clock_script())
         page = await context.new_page()
@@ -263,7 +264,8 @@ async def _grabber(context, page, settings: dict):
 async def render_video(looker, url: str, workspace: Path, page_path: str, sheet_dir: Path, *, out: str | None = None,
                        fmt: str = "mp4", width=None, height=None, fps=None, duration=None, start=0.0, scale=1,
                        audio: str | None = None, volume: float = 1.0, check: bool = False,
-                       times: list | None = None, frames: int = 12, poster_at: float | None = None) -> dict:
+                       times: list | None = None, frames: int = 12, poster_at: float | None = None,
+                       whom=None) -> dict:
     fmt = (fmt or "mp4").lower().lstrip(".")
     if fmt not in FORMATS:
         raise MediaError(f"format must be one of {', '.join(FORMATS)}.")
@@ -275,7 +277,7 @@ async def render_video(looker, url: str, workspace: Path, page_path: str, sheet_
     failed: list[dict] = []
     started = time.monotonic()
     async with _one_render, looker.slot():
-        context, page, declared = await _open(looker, url, 2 if str(scale) == "2" else 1, console, failed)
+        context, page, declared = await _open(looker, url, 2 if str(scale) == "2" else 1, console, failed, whom)
         try:
             settings = plan(declared, width=width, height=height, fps=fps, duration=duration, start=start, scale=scale)
             sound = None if check else _audio_path(workspace, audio or (declared or {}).get("audio"))
@@ -373,8 +375,9 @@ async def render_video(looker, url: str, workspace: Path, page_path: str, sheet_
 
 async def render_image(looker, url: str, workspace: Path, out: str, *, width: int = 1200, height: int | None = None,
                        scale: int = 1, selector: str | None = None, transparent: bool = False, dark: bool = False,
-                       wait_ms: int = 600, at: float | None = None) -> dict:
-    """One picture of a page (or of one element) saved into the project as a file to keep."""
+                       wait_ms: int = 600, at: float | None = None, whom=None) -> dict:
+    """One picture of a page (or of one element) saved into the project as a file to keep, signed in
+    at most as `whom` (session.Whom; None: nobody's sign-in)."""
     from . import workspace as ws
     try:
         target = ws.safe_path(workspace, out or "")
@@ -389,7 +392,7 @@ async def render_image(looker, url: str, workspace: Path, out: str, *, width: in
     console: list[dict] = []
     await looker.browser()
     async with looker.slot():
-        context = await looker.new_context(url, viewport={"width": width, "height": view_height},
+        context = await looker.new_context(url, whom, viewport={"width": width, "height": view_height},
                                            device_scale_factor=scale, color_scheme="dark" if dark else "light")
         try:
             if at is not None:

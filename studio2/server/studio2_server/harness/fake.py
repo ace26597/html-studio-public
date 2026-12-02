@@ -189,6 +189,10 @@ class FakeHarness:
             # The stand-in for an agent that checks the figures in one of the project's files.
             reply = await self._studio_tool(script, request, "check_file", {"path": text[11:].strip()},
                                             f"Check the figures in {text[11:].strip()}")
+        elif "look at the page" in low and request.studio_tool:
+            # The stand-in for an agent that looks at its page in the studio's browser.
+            reply = await self._studio_tool(script, request, "look_at_page", {"path": "/", "wait_ms": 0},
+                                            "Look at the page")
         elif "make it live" in low and request.studio_tool:
             reply = await self._studio_tool(script, request, "make_live", {}, "Make the app live")
         elif "risky" in low:

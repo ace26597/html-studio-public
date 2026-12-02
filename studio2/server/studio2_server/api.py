@@ -35,6 +35,7 @@ from .config import Settings, model_gateway
 from .datasources import DataError, run_query, run_schema, run_test
 from .library import LibraryError, test_server
 from .look import LookUnavailable
+from .session import PEOPLE_LIMIT, Whom, whom_of
 from .preview import bind, listen
 from .store import NoFreePort, ProjectNotFound
 from .studio import Studio
@@ -363,6 +364,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Someone on a shared studio who is not its owner."""
         return bool(settings.shared) and not owner(request)
 
+    def person(request: Request) -> str:
+        """The email the gate signed this request in with, "" when none (CONTRACT.md, "On a shared
+        studio: each person's own"). Kept with a request; never put in an answer to anyone else."""
+        return whom_of(request.scope).email
+
     KEY_FILES = "On a shared studio only its owner opens key files such as .env."
     NO_STUDIO_JSON = "On a shared studio only its owner changes studio.json, the command that starts a project's app."
 
@@ -371,6 +377,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "version": __version__, "fake": settings.fake,
                 "setup": {"needed": setup_api.first_run(settings)}, "shared": settings.shared,
                 "owner": owner(request),
+                # Whether this request has a person whose app sign-in the agent may use (session.py).
+                "person": not settings.shared or bool(person(request)),
                 "page_sign_in": True,       # every page port answers /__studio/here.gif and /__studio/back
                 "site": (settings.site_dir / "index.html").is_file(),
                 "build": await asyncio.to_thread(studio.build.view),
@@ -385,8 +393,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [project for project in studio.store.list() if not project.get("hidden")]
 
     @app.get("/api/projects")
-    async def list_projects():
-        return [studio.view(project) for project in visible_projects()]
+    async def list_projects(request: Request):
+        return [studio.view(project, whom_of(request.scope)) for project in visible_projects()]
 
     # -- find (CONTRACT.md, "Find words in a project's pages and across projects") ---------------
     # A scan reads files and folds text in a thread, and Python runs one such thread at a time: a
@@ -459,13 +467,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if example is None:
                 raise ApiError(400, "unknown_example", "There is no such example.")
             name = _clean_name(body.name) if (body.name or "").strip() else example["title"]
-            return studio.view(await studio.create_project(name, example=example["id"], owner=owner(request)))
+            return studio.view(await studio.create_project(name, example=example["id"], owner=owner(request)),
+                               whom_of(request.scope))
         try:
             project = await studio.create_project(_clean_name(body.name if body else None),
                                                   (body.template if body else None) or "blank", owner=owner(request))
         except KeyError:
             raise ApiError(400, "unknown_template", "There is no such template.") from None
-        return studio.view(project)
+        return studio.view(project, whom_of(request.scope))
 
     @app.post("/api/apps/inspect", dependencies=FOLDERS)
     async def inspect_folder(body: InspectBody):
@@ -493,17 +502,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/api/projects/attach", status_code=201, dependencies=FOLDERS)
-    async def attach_project(body: AttachBody):
+    async def attach_project(body: AttachBody, request: Request):
         project = await studio.attach_project(
             body.path, body.mode, _clean_name(body.name) if body.name and body.name.strip() else None,
             body.run, body.address, body.env_files, body.include_uncommitted)
-        return studio.view(project)
+        return studio.view(project, whom_of(request.scope))
 
     @app.get("/api/projects/{project_id}")
-    async def get_project(project_id: str):
+    async def get_project(project_id: str, request: Request):
         project = await studio.open_preview(studio.store.get(project_id))
         studio.app(project_id)
-        return studio.view(project)
+        return studio.view(project, whom_of(request.scope))
 
     def checked_options(raw, request: bool = True) -> dict:
         try:
@@ -562,14 +571,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     project.get("instructions") or project.get("instructions_cleared"))
             except instructions.InstructionsError as exc:
                 raise ApiError(400, "invalid_request", str(exc)) from None
-        if body.signed_in_looks is not None:
-            if body.signed_in_looks and settings.shared:
-                raise ApiError(403, "not_for_shared", "On a shared studio the agent never sees an app signed in "
-                               "as a person.")
+        whom, consent = whom_of(request.scope), None
+        if body.signed_in_looks is not None and settings.shared:
+            # Each person's own (CONTRACT.md, "On a shared studio: each person's own"): only the person
+            # the gate signed this request in with is added or taken out.
+            email = whom.email.strip().lower()
+            if body.signed_in_looks and not email:
+                raise ApiError(403, "not_for_shared", "On a shared studio the agent sees an app signed in only as "
+                               "a person the studio's gate signed in, and this request has none.")
+            if email:
+                # Kept by the studio (session.Consent), never in the project's own record or folder.
+                listed = studio.sessions.consent.people(project_id)
+                if body.signed_in_looks and email not in listed:
+                    if len(listed) >= PEOPLE_LIMIT:
+                        raise ApiError(409, "too_many_people", f"At most {PEOPLE_LIMIT} people can let the agent use "
+                                       "their sign-in in one project.")
+                    consent = [*listed, email]
+                elif not body.signed_in_looks:
+                    consent = [item for item in listed if item != email]
+        elif body.signed_in_looks is not None:
             changes["signed_in_looks"] = body.signed_in_looks
-            if not body.signed_in_looks:
-                studio.sessions.forget_person(project_id)
-        return studio.view(studio.store.update(project_id, **changes) if changes else project)
+        updated = studio.store.update(project_id, **changes) if changes else project
+        if consent is not None:
+            studio.sessions.consent.set(project_id, consent)
+        if body.signed_in_looks is True:
+            studio.sessions.switched_on(project_id, whom)      # what was noted while it was off is old news
+        elif body.signed_in_looks is False:
+            studio.sessions.forget_person(project_id, whom)
+        return studio.view(updated, whom)
 
     # -- the project's own app --------------------------------------------------------------
     def configured_app(project_id: str):
@@ -620,14 +649,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def app_logs(project_id: str, after: int = 0):
         return studio.app(project_id).logs(max(after, 0))
 
+    def look_for(request: Request) -> Whom | None:
+        """A look route carries the caller's sign-in, nobody else's. A GET from a page on another
+        origin (a sibling address can make the person's browser send one) carries nobody's."""
+        site = request.headers.get("sec-fetch-site")
+        if settings.shared and request.method == "GET" and site not in (None, "same-origin"):
+            return None
+        return whom_of(request.scope)
+
     @app.post("/api/projects/{project_id}/look")
-    async def look_with_actions(project_id: str, body: LookBody):
-        return await look(project_id, body.path, body.width, body.height, int(body.dark), int(body.full_page),
-                          body.wait_ms, body.actions, int(body.tiles), int(body.layout), body.top, body.dialogs)
+    async def look_with_actions(project_id: str, body: LookBody, request: Request):
+        return await look(request, project_id, body.path, body.width, body.height, int(body.dark),
+                          int(body.full_page), body.wait_ms, body.actions, int(body.tiles), int(body.layout),
+                          body.top, body.dialogs)
 
     @app.get("/api/projects/{project_id}/look")
-    async def look(project_id: str, path: str = "/", width: int = 1440, height: int = 900, dark: int = 0,
-                   full_page: int = 1, wait_ms: int = 1200, actions: list[dict] | None = None,
+    async def look(request: Request, project_id: str, path: str = "/", width: int = 1440, height: int = 900,
+                   dark: int = 0, full_page: int = 1, wait_ms: int = 1200, actions: list[dict] | None = None,
                    tiles: int = 1, layout: int = 1, top: int = 0, dialogs: str = "dismiss"):
         project = await studio.open_preview(studio.store.get(project_id))
         if not path.startswith("/") or "://" in path or path.startswith("//"):
@@ -639,12 +677,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 width=max(320, min(width, 2560)), height=max(320, min(height, 2000)), dark=bool(dark),
                 full_page=bool(full_page), wait_ms=wait_ms, actions=actions if isinstance(actions, list) else None,
                 tiles=bool(tiles), layout=bool(layout), top=max(0, top),
-                dialogs="accept" if dialogs == "accept" else "dismiss")
+                dialogs="accept" if dialogs == "accept" else "dismiss",
+                whom=look_for(request))
         except LookUnavailable as exc:
             raise ApiError(503, "look_unavailable", str(exc)) from None
 
     @app.post("/api/projects/{project_id}/drawings")
-    async def save_drawing(project_id: str, body: dict = Body(...)):
+    async def save_drawing(project_id: str, request: Request, body: dict = Body(...)):
         project = await studio.open_preview(studio.store.get(project_id))
         try:
             drawn = drawing.clean(body)
@@ -655,7 +694,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         images, note = [], None
         try:
             shots = await studio.looker.drawing_shots(
-                f"http://127.0.0.1:{project['port']}" + drawn["path"], drawn, folder, stem)
+                f"http://127.0.0.1:{project['port']}" + drawn["path"], drawn, folder, stem,
+                whom=whom_of(request.scope))      # the pictures go with the drawer's own message
             images = [{"path": f"attachments/{shot['file'].name}", "marks": shot["marks"]} for shot in shots]
         except LookUnavailable as exc:
             note = str(exc)
@@ -722,14 +762,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await asyncio.to_thread(studio.saved.import_zip, b"".join(chunks), confirm == "1")
 
     @app.put("/api/projects/{project_id}/uses-template")
-    async def use_template(project_id: str, body: dict = Body(...)):
+    async def use_template(project_id: str, request: Request, body: dict = Body(...)):
         idle_project(project_id)
-        return studio.view(await studio.use_template(project_id, str(body.get("template") or "")))
+        return studio.view(await studio.use_template(project_id, str(body.get("template") or "")),
+                           whom_of(request.scope))
 
     @app.delete("/api/projects/{project_id}/uses-template")
-    async def stop_using_template(project_id: str):
+    async def stop_using_template(project_id: str, request: Request):
         idle_project(project_id)
-        return studio.view(await studio.use_template(project_id, None))
+        return studio.view(await studio.use_template(project_id, None), whom_of(request.scope))
 
     # -- generated media --------------------------------------------------------------------
     @app.get("/api/generation")
@@ -1311,9 +1352,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # a shared studio's owner waits only for its own project (turns.should_queue).
         if studio.turns.should_queue(project_id, owner(request), body.queue):
             return {"queued_id": studio.turns.enqueue(project, body.text, selection, body.connection,
-                                                       body.model, attachments, options, owner=owner(request))}
+                                                       body.model, attachments, options, owner=owner(request),
+                                                       person=person(request))}
         return {"turn_id": studio.turns.start(project, body.text, selection, body.connection, body.model,
-                                              attachments, options=options, owner=owner(request))}
+                                              attachments, options=options, owner=owner(request),
+                                              person=person(request))}
 
     # -- what the requests cost --------------------------------------------------------------
     @app.get("/api/projects/{project_id}/cost")
@@ -1342,6 +1385,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return studio.turns.card_needs_owner(turn_id, approval_id, event.get("tool"))
         return False
 
+    NOT_YOURS = "Only the person who started this request can answer it while it uses their sign-in."
+
+    def steered_by_another(request: Request, project_id: str, turn_id: str) -> bool:
+        """On a shared studio, while the request's starter has the option on, only they may steer it
+        (CONTRACT.md, "On a shared studio: each person's own"): their sign-in is what the agent acts with."""
+        if not settings.shared:
+            return False
+        starter = (studio.turns.started_by.get(turn_id) or "").strip().lower()
+        if not starter or not studio.sessions.allowed(studio.store.get(project_id), Whom(starter)):
+            return False
+        return person(request).strip().lower() != starter
+
+    def note_steerer(request: Request, turn_id: str) -> None:
+        """An answer or an allow that was taken. From anyone but the request's starter it ends that
+        request's use of the starter's sign-in: what they said is now part of what the agent acts on,
+        and the starter might switch the option on only afterwards."""
+        if settings.shared and person(request).strip().lower() != (
+                studio.turns.started_by.get(turn_id) or "").strip().lower():
+            studio.turns.steered.add(turn_id)
+
     @app.post("/api/projects/{project_id}/turns/{turn_id}/approvals/{approval_id}", status_code=204)
     async def answer_approval(project_id: str, turn_id: str, approval_id: str, body: Decision, request: Request):
         studio.store.get(project_id)
@@ -1349,8 +1412,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # owner may do (CONTRACT.md): on a shared studio only its owner may allow it.
         if body.decision == "allow" and guest(request) and card_needs_owner(project_id, turn_id, approval_id):
             raise ApiError(403, "owner_only", "Only this studio's owner can allow this.")
+        if body.decision == "allow" and steered_by_another(request, project_id, turn_id):
+            raise ApiError(403, "not_your_request", NOT_YOURS)
         if studio.turns.active.get(project_id) != turn_id or not studio.turns.answer(turn_id, approval_id, body.decision):
             raise ApiError(404, "unknown_approval", "That request is no longer waiting for an answer.")
+        if body.decision == "allow":
+            note_steerer(request, turn_id)
         return Response(status_code=204)
 
     @app.post("/api/projects/{project_id}/turns/{turn_id}/questions/{question_id}", status_code=204)
@@ -1361,12 +1428,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body = await request.json()
         except ValueError:
             raise ApiError(400, "invalid_answer", "Send {answers: [...]} or {skip: true}.") from None
+        skipping = isinstance(body, dict) and body.get("skip") is True and not body.get("answers")
+        if not skipping and steered_by_another(request, project_id, turn_id):
+            raise ApiError(403, "not_your_request", NOT_YOURS)
         try:
             waiting = studio.turns.active.get(project_id) == turn_id and studio.turns.reply(turn_id, question_id, body)
         except questions.QuestionsError as exc:
             raise ApiError(400, "invalid_answer", str(exc)) from None
         if not waiting:
             raise ApiError(404, "unknown_question", "That question is no longer waiting for an answer.")
+        if not skipping:
+            note_steerer(request, turn_id)
         return Response(status_code=204)
 
     @app.post("/api/projects/{project_id}/turns/{turn_id}/stop", status_code=202)

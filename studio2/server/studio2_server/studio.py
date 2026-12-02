@@ -31,7 +31,7 @@ from .modelcheck import ModelChecks
 from .costs import CURRENT_TURN, RESTART_ERROR, Costs
 from .library import KeychainJson, Library, MemoryJson
 from .look import Looker
-from .session import SETTING as SIGNED_IN_SETTING, Sessions
+from .session import CONSENT_FILE, SETTING as SIGNED_IN_SETTING, Consent, Sessions
 from .picker import Picker
 from .preview import Previews
 from .sources import Sources
@@ -102,13 +102,16 @@ class Studio:
         # The person's sign-in for each project, in memory only (session.py).
         self.sessions = Sessions(lambda: bool(self.settings.shared), self._project_or_none, self._project_on_port,
                                  folder=self.store.dir, own_names=lambda: self.names | {
-                                     h.strip().lower().strip("[]") for h in settings.hosts})
+                                     h.strip().lower().strip("[]") for h in settings.hosts},
+                                 # Who has the option on: the studio's own file, outside every project folder.
+                                 consent=Consent(settings.data_dir / CONSENT_FILE))
         self.gate = gate_for(settings)       # one for every port: it keeps the gate's keys
         self.previews = Previews(settings.hosts, tls=settings.tls, guard=lambda app: AccessGuard(
             app, settings.access_key, settings.port, own_login=False, open_tailnet=settings.open_tailnet,
             names=self.names, gate=self.gate), sessions=self.sessions,
             # Key files are never served to a guest of a shared studio (CONTRACT.md, "What a guest may not do").
-            hide_keys=lambda scope: bool(settings.shared) and not is_owner(scope, settings))
+            hide_keys=lambda scope: bool(settings.shared) and not is_owner(scope, settings),
+            gate_header=self.gate.header.decode("latin-1") if self.gate else None)
         self.watchers = Watchers(self._files_changed)
         self.turns = TurnRunner(self)
         self.saved = Templates(settings)
@@ -232,11 +235,13 @@ class Studio:
         return self.store.get(project_id)
 
     # -- project apps -----------------------------------------------------------------------
-    def view(self, project: dict) -> dict:
-        """The Project object the API returns."""
+    def view(self, project: dict, whom=None) -> dict:
+        """The Project object the API returns, to the person `whom` stands for (session.Whom): on a
+        shared studio `signed_in_looks` is that person's own, and who else has it on is never said."""
         app = self.apps.get(project["id"])
         known = {item["id"] for item in self.data.list()}
-        public = {key: value for key, value in project.items() if key not in ("token", "name_offered", "instructions_cleared")}
+        hidden = ("token", "name_offered", "instructions_cleared", "signed_in_people")   # who has the sign-in on: no one's to read
+        public = {key: value for key, value in project.items() if key not in hidden}
         return {**public, "preview_url": preview_url_for(project["port"]),
                 "name_suggestion": project.get("name_suggestion") or None,
                 "approvals": project.get("approvals", "ask"),
@@ -249,7 +254,7 @@ class Studio:
                 "uses_template": project.get("uses_template") or None,
                 "from_example": project.get("from_example") or None,
                 "attach": project.get("attach") or None, "app_config": project.get("app_config"),
-                "signed_in_looks": self.sessions.allowed(project),
+                "signed_in_looks": self.sessions.allowed(project, whom),
                 "ship": self.ships.view(project) if project.get("attach") else None,
                 "app": {"configured": bool(app and (app.run or app.address)), "state": app.state if app else "none"}}
 
@@ -341,7 +346,7 @@ class Studio:
             self.picker.begin(project_id, picked.get("turn_id") or "", picked, made["loaded"], made["plugin_dir"],
                               list(servers))
         if not self.settings.fake:
-            servers = {tools.SERVER_NAME: tools.build_server(self, project_id), **servers}
+            servers = {tools.SERVER_NAME: tools.build_server(self, project_id, (picked or {}).get("turn_id")), **servers}
         return {"plugin_dir": made["plugin_dir"], "mcp_servers": servers, "ask_first": asked & set(servers)}
 
     async def prepare_turn(self, project_id: str, turn_id: str, text: str, connection: dict,
@@ -515,10 +520,11 @@ class Studio:
     FACTS_SAME = ("- The standing facts about this project are unchanged since the last full <studio-project> "
                   "block in this conversation, which still holds. What follows is about this request.")
 
-    def project_facts(self, project_id: str, picked: dict | None = None) -> tuple[str, str]:
+    def project_facts(self, project_id: str, picked: dict | None = None, whom=None) -> tuple[str, str]:
         """→ (standing, current): what the agent needs to know about this project. `standing` changes
         only when the project does (it is sent again only then, turns.TurnRunner); `current` is about
-        this request (what was picked, the app's state) and goes with every message."""
+        this request (what was picked, the app's state) and goes with every message. `whom`: the
+        person who started the request (session.Whom; None, nobody)."""
         project = self.store.get(project_id)
         app = self.app(project_id)
         api = f"http://127.0.0.1:{self.settings.port}/api/projects/{project_id}/app"
@@ -567,12 +573,16 @@ class Studio:
                          instructions.fact(project.get("instructions"), bool(project.get("instructions_cleared")))):
             if standing:
                 lines.append(standing)
-        if self.looker.reason() is None:
-            lines.append(self._signed_in_context(project))
+        # On a shared studio the line is about whoever started this request, so it goes with every
+        # message (below), never in the standing part another person's request would be told is unchanged.
+        if self.looker.reason() is None and not self.settings.shared:
+            lines.append(self._signed_in_context(project, whom))
         kept_notes = project_notes(self.store.workspace(project_id))
         if kept_notes:
             lines.append(kept_notes)
         current = [self._library_context(project, picked)]
+        if self.looker.reason() is None and self.settings.shared:
+            current.append(self._signed_in_context(project, whom))
         if planned := plan_lines(project.get("plan")):
             current.append(planned)
         if too_large := self._left_out_line(project_id):
@@ -620,22 +630,35 @@ class Studio:
         return (f"- These files are larger than {megabytes} MB, so they are not saved in versions and undo cannot "
                 f"bring them back: {shown}{more}. Do not commit them with git yourself.")
 
-    def agent_context(self, project_id: str, picked: dict | None = None, standing: bool = True) -> str:
+    def agent_context(self, project_id: str, picked: dict | None = None, standing: bool = True, whom=None) -> str:
         """The project facts for one message (turns.compose_prompt): in full, or (standing=False) with
         the standing part replaced by one line saying it is unchanged."""
-        kept, current = self.project_facts(project_id, picked)
+        kept, current = self.project_facts(project_id, picked, whom)
         return "\n".join([self.FACTS_HEAD, kept if standing else self.FACTS_SAME, current])
 
-    def _signed_in_context(self, project: dict) -> str:
-        """The one sentence about seeing the app signed in (CONTRACT.md, "Seeing an app signed in as the person")."""
+    def _signed_in_context(self, project: dict, whom=None) -> str:
+        """The one sentence about seeing the app signed in (CONTRACT.md, "Seeing an app signed in as the
+        person"). On a shared studio it is written for the person who started this request and says
+        nothing about anyone else's sign-in."""
+        if self.settings.shared:
+            if self.sessions.allowed(project, whom):
+                said = ("your looks carry the sign-in for this app of the person who started this request, when "
+                        "their browser has one (the result's `signed_in` says whether it did), and nobody else's; "
+                        "if the page still asks to sign in, ask them to open or reload it in the studio signed in")
+            else:
+                said = ("your looks do not carry the sign-in of the person who started this request (the option "
+                        f"“{SIGNED_IN_SETTING}” in the project's menu is off for them, or the studio does not know "
+                        "who they are); if the page asks to sign in, say so")
+            return (f"- Signing in: {said}. Never guess or make up credentials to get past a sign-in. A sign-in "
+                    "you do with `actions` (with credentials someone gave you in this chat) lasts across your looks "
+                    "until the studio stops.")
         if self.sessions.allowed(project):
             said = ("your looks carry the person's sign-in for this app when their browser has one (the "
                     "result's `signed_in` says whether it did); if the page still asks to sign in, ask them to "
                     "open or reload it in the studio signed in")
         else:
             said = (f"your looks do not carry the person's sign-in for this app (the option “{SIGNED_IN_SETTING}” "
-                    "in the project's menu is off" + (", and this studio is shared" if self.settings.shared else "")
-                    + "); if the page asks to sign in, say so")
+                    "in the project's menu is off); if the page asks to sign in, say so")
         return (f"- Signing in: {said}. Never guess or make up credentials to get past a sign-in. A sign-in "
                 "you do with `actions` (with credentials the person gave you) lasts across your looks until "
                 "the studio stops.")

@@ -34,7 +34,7 @@ export interface Project {
   app_config?: { run?: string; restart?: string; address?: string } | null;
   /** Step 3l: how this attached project is made live; null for other projects. */
   ship?: ShipView | null;
-  /** The agent's looks carry the person's sign-in (effective value; false on a shared studio). */
+  /** The agent's looks carry the person's sign-in (effective value; on a shared studio the asking person's own). */
   signed_in_looks?: boolean;
   /** Context from this computer: folders, files and addresses the agent reads (absent on an older server). */
   context?: ContextItem[];
@@ -709,6 +709,9 @@ export interface Health {
   shared?: boolean;
   /** Whether this request is the studio owner's (always on a studio that is not shared). Absent on an older server. */
   owner?: boolean;
+  /** Whether the studio's gate signed this request in with an email: on a shared studio the option
+   * "Let the agent use my sign-in" is offered only then. Always true when not shared; absent on an older server. */
+  person?: boolean;
   /** The guide and the benchmarks are served by this studio under `/site/`. */
   site?: boolean;
   /** The page server answers the sign-in trip for a page with its own address (an older server does not). */

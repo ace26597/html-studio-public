@@ -72,7 +72,7 @@ async def test_a_drawing_is_saved_photographed_and_sent_with_a_turn(client, stud
     pid = project["id"]
     seen = {}
 
-    async def shots(url, drawn, directory, stem):
+    async def shots(url, drawn, directory, stem, whom=None):
         seen["url"] = url
         directory.mkdir(parents=True, exist_ok=True)
         (directory / f"{stem}-1.jpg").write_bytes(b"jpg")
@@ -94,7 +94,7 @@ async def test_a_drawing_is_saved_photographed_and_sent_with_a_turn(client, stud
 async def test_without_a_browser_the_drawing_is_still_saved(client, studio, project, monkeypatch):
     from studio2_server.look import LookUnavailable
 
-    async def shots(*_a):
+    async def shots(*_a, whom=None):
         raise LookUnavailable("No Chromium is cached on this machine.")
 
     monkeypatch.setattr(studio.looker, "drawing_shots", shots)

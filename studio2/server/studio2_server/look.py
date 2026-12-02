@@ -128,28 +128,29 @@ class Looker:
         """`async with looker.slot():` — at most two pages are open in the browser at once."""
         return self._slots
 
-    async def _open(self, browser, url: str | None, **options):
+    async def _open(self, browser, url: str | None, whom=None, **options):
         """→ (context, plan). Every context the studio opens comes from here: for a project's own
-        page it carries the person's sign-in or the agent's kept one (session.py); for any other
-        URL, or `url` None, nothing."""
+        page it carries the sign-in of the person `whom` stands for (session.Whom; None: nobody's)
+        or the agent's kept one (session.py); for any other URL, or `url` None, nothing."""
         if self.sessions is None:
             return await browser.new_context(**options), None
-        return await self.sessions.open(browser, url, **options)
+        return await self.sessions.open(browser, url, whom, **options)
 
-    async def new_context(self, url: str | None, **options):
-        """A browser context for loading `url` (media.py renders with it)."""
-        context, _plan = await self._open(await self._ensure(), url, **options)
+    async def new_context(self, url: str | None, whom=None, **options):
+        """A browser context for loading `url` (media.py renders with it), signed in at most as `whom`."""
+        context, _plan = await self._open(await self._ensure(), url, whom, **options)
         return context
 
     async def look(self, url: str, directory: Path, *, width: int = 1440, height: int = 900,
                    dark: bool = False, full_page: bool = True, wait_ms: int = 1200,
                    actions: list[dict] | None = None, tiles: bool = True, layout: bool = True,
-                   top: int = 0, signed_in: bool = True, dialogs: str = "dismiss") -> dict:
+                   top: int = 0, signed_in: bool = True, dialogs: str = "dismiss", whom=None) -> dict:
         """Load `url`, act, and save a picture of it. `tiles`: also save the page as pieces a model
         can read (the one picture of a tall page reaches it scaled down). `layout`: also measure
         the page (layout.py). The studio's own looks ask for neither. `top`: where the picture
         starts, in page pixels, for the parts of a long page below the first MAX_HEIGHT.
-        `signed_in` False: a clean browser, for a picture that leaves the project. `dialogs`: "dismiss"
+        `signed_in` False: a clean browser, for a picture that leaves the project. `whom`: the person
+        (session.Whom) whose sign-in the look may carry; None, nobody's. `dialogs`: "dismiss"
         (Cancel, as a browser with no one there would) or "accept" (OK; a prompt gets its default text)
         for every alert, confirm, prompt or beforeunload during this look; each is listed in `dialogs`."""
         if dialogs not in DIALOG_ANSWERS:
@@ -182,7 +183,7 @@ class Looker:
         async with self._slots:
             # A phone's screen has at least twice the pixels of its CSS width; the pieces use them.
             density = 2 if tiles and width < NARROW else 1
-            context, plan = await self._open(browser, url if signed_in else None,
+            context, plan = await self._open(browser, url if signed_in else None, whom if signed_in else None,
                                              viewport={"width": width, "height": height},
                                              device_scale_factor=density,
                                              color_scheme="dark" if dark else "light")
@@ -266,15 +267,16 @@ class Looker:
             for old in [*directory.glob(f"look-{stamp}.*"), *directory.glob(f"look-{stamp}-*.*")]:
                 old.unlink(missing_ok=True)
 
-    async def drawing_shots(self, url: str, drawing: dict, directory: Path, stem: str) -> list[dict]:
-        """Redraw the person's marks on a fresh render → [{file, marks}] one image per marked region."""
+    async def drawing_shots(self, url: str, drawing: dict, directory: Path, stem: str, whom=None) -> list[dict]:
+        """Redraw the person's marks on a fresh render → [{file, marks}] one image per marked region,
+        signed in at most as `whom` (the person who drew)."""
         from .drawing import REPLAY_JS, regions
         browser = await self._ensure()
         directory.mkdir(parents=True, exist_ok=True)
         width, height = drawing["viewport"]["width"], drawing["viewport"]["height"]
         async with self._slots:
             context, _plan = await self._open(
-                browser, url, viewport={"width": width, "height": height}, device_scale_factor=2 if width < 700 else 1,
+                browser, url, whom, viewport={"width": width, "height": height}, device_scale_factor=2 if width < 700 else 1,
                 color_scheme="dark" if drawing.get("dark") else "light")
             try:
                 page = await context.new_page()

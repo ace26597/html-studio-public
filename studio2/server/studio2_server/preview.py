@@ -319,8 +319,12 @@ class PreviewApp:
     """A minimal ASGI static server for one workspace."""
 
     def __init__(self, workspace: Path, target=None, sessions=None, project_id: str | None = None,
-                 hide_keys=None):
+                 hide_keys=None, gate_header: str | None = None):
         self.workspace = workspace
+        # The gate's signed token is never the app's to see (CONTRACT.md, "The gate's token is never an
+        # app's to see"): with it the app could ask the studio as the person who opened the page. The
+        # default name goes too when no gate is configured, or another is.
+        self.gate_headers = tuple({signin.GATE_HEADER, (gate_header or signin.GATE_HEADER).strip().lower()})
         self.hide_keys = hide_keys or (lambda _scope: False)      # → leave key files (keyfiles.py) out
         self.target = target or (lambda: ("static", None, None))  # → (mode, app port, app)
         self.sessions, self.project_id = sessions, project_id      # the person's sign-in (session.py)
@@ -473,9 +477,9 @@ class PreviewApp:
         request_headers = [(k, v) for k, v in scope["headers"]
                            if k.decode("latin-1").lower() not in (
                                "host", "accept-encoding", "connection", "if-none-match", "if-modified-since",
-                               signin.MARKER, *NOT_FORWARDED)]
+                               signin.MARKER, *NOT_FORWARDED, *self.gate_headers)]
         request_headers = [(k, signin.without_access_cookie(v)) if k.lower() == b"cookie" else (k, v)
-                           for k, v in request_headers]   # the studio's access key is never the app's to see
+                           for k, v in request_headers]   # the studio's access key and the gate's are never the app's
         request_headers = [(k, v) for k, v in request_headers if not (k.lower() == b"cookie" and not v)]
         request_headers.append((b"host", upstream_host.encode()))
         request_headers = self._own_origin(scope, request_headers, upstream_host)
@@ -802,8 +806,9 @@ class Previews:
     """One listening socket per project and address, all in the studio's event loop."""
 
     def __init__(self, hosts: tuple[str, ...] = (), guard=None, tls: tuple[str, str] | None = None,
-                 sessions=None, hide_keys=None):
+                 sessions=None, hide_keys=None, gate_header: str | None = None):
         self.tls = tls
+        self.gate_header = gate_header     # the configured gate's header name, removed from what apps get
         self.hide_keys = hide_keys
         self.sessions = sessions
         self.running: dict[str, tuple[list[asyncio.AbstractServer], ServerState, int]] = {}
@@ -820,7 +825,8 @@ class Previews:
             return
         sockets = bind(self.hosts, port)
         state = ServerState()
-        servers = await listen(self.guard(PreviewApp(workspace, target, self.sessions, project_id, self.hide_keys)),
+        servers = await listen(self.guard(PreviewApp(workspace, target, self.sessions, project_id, self.hide_keys,
+                                                          self.gate_header)),
                                sockets, self.tls, state)
         self.running[project_id] = (servers, state, port)
 

@@ -276,7 +276,7 @@ async def t_query_database(studio, project_id, args):
     return result
 
 
-async def t_look_at_page(studio, project_id, args):
+async def t_look_at_page(studio, project_id, args, whom=None):
     dialogs = str(args.get("dialogs") or "dismiss").strip().lower()
     if dialogs not in ("dismiss", "accept"):
         raise ToolError('dialogs is "dismiss" (the default: Cancel) or "accept" (OK, and a prompt gets its default text).')
@@ -306,7 +306,7 @@ async def t_look_at_page(studio, project_id, args):
             width=max(320, min(int(args.get("width") or 1440), 2560)), dark=bool(args.get("dark")),
             full_page=args.get("full_page", True) is not False, wait_ms=int(args.get("wait_ms") or 1200),
             actions=args.get("actions") if isinstance(args.get("actions"), list) else None,
-            top=max(0, int(args.get("top") or 0)), signed_in=not outside, dialogs=dialogs)
+            top=max(0, int(args.get("top") or 0)), signed_in=not outside, dialogs=dialogs, whom=whom)
     except LookUnavailable as exc:
         raise ToolError(str(exc)) from None
     result["next"] = look_next(result)
@@ -428,7 +428,7 @@ def _page_url(project: dict, relative: str, workspace: Path) -> str:
     return f"http://127.0.0.1:{project['port']}/{address}" + (f"?{query}" if query else "")
 
 
-async def t_render_video(studio, project_id, args):
+async def t_render_video(studio, project_id, args, whom=None):
     workspace = _workspace(studio, project_id)
     relative = str(args.get("path") or "")
     project = await studio.open_preview(studio.store.get(project_id))
@@ -440,12 +440,12 @@ async def t_render_video(studio, project_id, args):
             start=args.get("start") or 0, scale=args.get("scale") or 1, audio=args.get("audio") or None,
             volume=args.get("volume") if args.get("volume") is not None else 1.0, check=bool(args.get("check")),
             times=args.get("times") if isinstance(args.get("times"), list) else None,
-            frames=args.get("frames") or 12, poster_at=args.get("poster_at"))
+            frames=args.get("frames") or 12, poster_at=args.get("poster_at"), whom=whom)
     except (media.MediaError, LookUnavailable) as exc:
         raise ToolError(str(exc)) from None
 
 
-async def t_render_image(studio, project_id, args):
+async def t_render_image(studio, project_id, args, whom=None):
     workspace = _workspace(studio, project_id)
     relative = str(args.get("path") or "index.html")
     project = await studio.open_preview(studio.store.get(project_id))
@@ -455,7 +455,7 @@ async def t_render_image(studio, project_id, args):
             width=args.get("width") or 1200, height=args.get("height") or None, scale=args.get("scale") or 1,
             selector=args.get("selector") or None, transparent=bool(args.get("transparent")),
             dark=bool(args.get("dark")), wait_ms=args.get("wait_ms") if args.get("wait_ms") is not None else 600,
-            at=args.get("at"))
+            at=args.get("at"), whom=whom)
     except (media.MediaError, LookUnavailable) as exc:
         raise ToolError(str(exc)) from None
 
@@ -971,12 +971,21 @@ def guest_request(studio, project_id: str) -> bool:
     return studio.turns.active.get(project_id) not in studio.turns.by_owner
 
 
-async def call(studio, project_id: str, name: str, args: dict) -> dict:
-    """Run one tool → the MCP result ({content, is_error?}). Never raises."""
+# Tools that open the project's page in the studio's browser: told for whom (session.Whom), so a
+# look carries at most the sign-in of the person who started the request that called it.
+FOR_WHOM = frozenset({"look_at_page", "render_image", "render_video"})
+
+
+async def call(studio, project_id: str, name: str, args: dict, turn_id: str | None = None) -> dict:
+    """Run one tool → the MCP result ({content, is_error?}). Never raises. `turn_id`: the request
+    that called it; without one, or once it is no longer running, a look carries nobody's sign-in."""
     try:
         if name in OWNER_TOOLS and guest_request(studio, project_id):
             raise ToolError(OWNER_TOOLS[name])
-        result = await HANDLERS[name](studio, project_id, args or {})
+        if name in FOR_WHOM:
+            result = await HANDLERS[name](studio, project_id, args or {}, whom=studio.turns.whom(project_id, turn_id))
+        else:
+            result = await HANDLERS[name](studio, project_id, args or {})
         text = json.dumps(result, ensure_ascii=False, default=str)
         if len(text) > RESULT_CAP:
             text = text[:RESULT_CAP] + "\n… (cut: ask for less, or save the result to a file and read that)"
@@ -1044,14 +1053,15 @@ def registered(studio, project_id: str) -> list[tuple[str, str, dict, Handler]]:
     return [entry for entry in TOOLS if fits(entry[0])]
 
 
-def build_server(studio, project_id: str):
-    """→ the SDK's in-process MCP server config for one turn of one project."""
+def build_server(studio, project_id: str, turn_id: str | None = None):
+    """→ the SDK's in-process MCP server config for one turn of one project. `turn_id`: that turn,
+    so a look carries at most its starter's sign-in (without one, nobody's)."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
 
     def wrap(name: str, description: str, schema: dict):
         @tool(name, description, schema)
         async def handler(args):
-            return await call(studio, project_id, name, args)
+            return await call(studio, project_id, name, args, turn_id=turn_id)
         return handler
 
     return create_sdk_mcp_server(SERVER_NAME, "1.0.0", [wrap(n, d, s) for n, d, s, _h in registered(studio, project_id)])

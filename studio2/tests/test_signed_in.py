@@ -126,8 +126,11 @@ def report_headers(origin: str, **extra) -> dict:
     return {"origin": origin, "content-type": "application/json", "sec-fetch-site": "same-origin", **extra}
 
 
-async def look(studio, pid: str, **args) -> dict:
-    return await tools.t_look_at_page(studio, pid, {"path": "/", "wait_ms": 200, **args})
+ME = signin.Whom()        # the one person of a studio that is not shared
+
+
+async def look(studio, pid: str, whom=ME, **args) -> dict:
+    return await tools.t_look_at_page(studio, pid, {"path": "/", "wait_ms": 200, **args}, whom=whom)
 
 
 # -- the setting ---------------------------------------------------------------------------------------
@@ -145,7 +148,9 @@ async def test_the_setting_is_on_for_the_studios_own_apps_and_off_for_a_brought_
     assert "Let the agent use my sign-in" in studio.agent_context(pid)
 
 
-async def test_a_shared_studio_refuses_it_and_keeps_nothing(client, studio, project):
+async def test_a_shared_studio_keeps_nothing_for_a_request_without_a_person(client, studio, project):
+    """Without the gate's signed email there is no person: refused, and nothing of a browser kept
+    (each person's own is in test_person_sign_in.py)."""
     pid = project["id"]
     studio.settings.shared = True
     try:
@@ -157,8 +162,9 @@ async def test_a_shared_studio_refuses_it_and_keeps_nothing(client, studio, proj
             await web.get(project["preview_url"], headers=page_load(f"sid={COOKIE}"))
             await web.post(origin + signin.REPORT_PATH, headers=report_headers(origin),
                            content=json.dumps({"local": [["token", TOKEN]]}))
-        assert studio.sessions.holds(pid) == {"person": False, "kept": False, "seen": True}
-        assert "shared" in studio.sessions.plan(f"http://127.0.0.1:{project['port']}/").note
+        assert studio.sessions.holds(pid) == {"person": False, "kept": False, "seen": False}
+        assert not studio.sessions.anyone(pid)
+        assert studio.sessions.plan(f"http://127.0.0.1:{project['port']}/", ME).note is None
     finally:
         studio.settings.shared = False
 
@@ -188,15 +194,15 @@ async def test_the_report_takes_only_what_the_projects_own_page_sends(client, st
         forged = report_headers(origin, **{signin.MARKER: "a-guess"})
         taken = await web.post(url, content=body, headers={**forged, "cookie": f"sid={COOKIE}; studio2_access=k"})
         assert taken.status_code == 204 and taken.content == b""
-        held = studio.sessions._person[pid]
+        held = studio.sessions._person[(pid, "")]
         assert held.cookies == [("sid", COOKIE)]                                          # never the studio's own
         assert held.local == [("token", TOKEN)] and held.session == [("s", SESSION_TOKEN)]
         too_big = json.dumps({"local": [["x", "y" * (signin.STORAGE_LIMIT + 10)]]})
         assert (await web.post(url, content=too_big, headers=report_headers(origin))).status_code == 204
-        assert studio.sessions._person[pid].local == [] and studio.sessions._person[pid].too_large
-        assert "64 KB" in studio.sessions.plan(f"http://127.0.0.1:{project['port']}/").note
+        assert studio.sessions._person[(pid, "")].local == [] and studio.sessions._person[(pid, "")].too_large
+        assert "64 KB" in studio.sessions.plan(f"http://127.0.0.1:{project['port']}/", ME).note
         await web.post(url, content=too_big, headers={**report_headers(origin), "cookie": f"sid={COOKIE}"})
-    plan = studio.sessions.plan(f"http://127.0.0.1:{project['port']}/")
+    plan = studio.sessions.plan(f"http://127.0.0.1:{project['port']}/", ME)
     assert plan.person is not None and plan.person.cookies and "only its cookies" in plan.note
 
 
@@ -207,16 +213,16 @@ async def test_page_loads_from_the_persons_browser_keep_their_cookies(client, st
         await web.get(project["preview_url"], headers={"cookie": f"sid={COOKIE}"})       # not a browser's page load
         assert studio.sessions.holds(pid)["person"] is False
         await web.get(project["preview_url"], headers=page_load(f"sid={COOKIE}"))
-        assert studio.sessions._person[pid].cookies == [("sid", COOKIE)]
+        assert studio.sessions._person[(pid, "")].cookies == [("sid", COOKIE)]
         await web.get(project["preview_url"], headers={**page_load("sid=other"), signin.MARKER: studio.sessions.secret})
-        assert studio.sessions._person[pid].cookies == [("sid", COOKIE)]                  # the studio's own browser
+        assert studio.sessions._person[(pid, "")].cookies == [("sid", COOKIE)]                  # the studio's own browser
     # Switched off: forgotten at once, and not kept again while it is off.
     await client.patch(f"/api/projects/{pid}", json={"signed_in_looks": False})
     assert studio.sessions.holds(pid) == {"person": False, "kept": False, "seen": True}
     async with httpx.AsyncClient() as web:
         await web.get(project["preview_url"], headers=page_load(f"sid={COOKIE}"))
     assert pid not in studio.sessions._person
-    plan = studio.sessions.plan(f"http://127.0.0.1:{project['port']}/")
+    plan = studio.sessions.plan(f"http://127.0.0.1:{project['port']}/", ME)
     assert plan.person is None and "Let the agent use my sign-in" in plan.note
     assert "guess" in plan.note and "project's menu" in plan.note
     # Deleting the project forgets everything about it.
@@ -244,11 +250,11 @@ async def test_the_studio_stopping_forgets_everything(settings):
 
 def test_a_plan_is_made_only_for_a_projects_own_loopback_address():
     sessions = signin.Sessions(lambda: False, lambda pid: {"id": pid}, lambda port: "p_1" if port == 8201 else None)
-    sessions._person["p_1"] = signin.Snapshot(cookies=[("sid", COOKIE)])
-    assert sessions.plan("http://127.0.0.1:8201/x").person is not None
+    sessions._person[("p_1", "")] = signin.Snapshot(cookies=[("sid", COOKIE)])
+    assert sessions.plan("http://127.0.0.1:8201/x", ME).person is not None
     for url in ("http://127.0.0.1:8202/", "http://localhost:8201/", "https://example.com/", "http://127.0.0.1.nip.io:8201/",
                 None, "file:///etc/hosts"):
-        plan = sessions.plan(url)
+        plan = sessions.plan(url, ME)
         assert plan.person is None and plan.storage_state() is None and plan.project_id is None
 
 
@@ -310,6 +316,103 @@ async def test_a_look_sees_the_app_signed_in_only_when_the_person_allows_it(clie
              "\n".join(r.getMessage() for r in caplog.records if r.name.startswith(("studio2", "uvicorn")))]
     for value in SECRETS:
         assert [index for index, text in enumerate(files) if value in text] == [], value
+
+
+# An app as a dev server is: its page opens a WebSocket and an event stream to its own address.
+LIVE_APP = '''
+import base64, hashlib, os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+PAGE = b"""<!doctype html><html><head><title>Live</title></head><body>
+<p id="ws">socket: waiting</p><p id="sse">stream: waiting</p>
+<script>
+var ws = new WebSocket("ws://" + location.host + "/ws");
+ws.onopen = function () { document.getElementById("ws").textContent = "socket: open"; };
+ws.onerror = function () { document.getElementById("ws").textContent = "socket: refused"; };
+var es = new EventSource("/events");
+es.onmessage = function (e) { document.getElementById("sse").textContent = "stream: " + e.data; es.close(); };
+es.onerror = function () { document.getElementById("sse").textContent = "stream: refused"; es.close(); };
+</script></body></html>"""
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.path == "/ws":
+            key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+            self.end_headers()
+            self.connection.recv(1024)          # open until the page goes
+            self.close_connection = True
+            return
+        if self.path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"data: hello\\n\\n")
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(PAGE)))
+        self.end_headers()
+        self.wfile.write(PAGE)
+    def log_message(self, *a): pass
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+'''
+
+
+@needs_browser
+async def test_a_page_in_the_studios_browser_opens_its_own_socket_and_stream(client, studio, project):
+    """The studio answers the page's requests itself, so the browser no longer knows the page came
+    from this machine and refused what the page opens directly: its own WebSocket and event
+    stream. A dev server's page waits on that socket before it draws anything, so the agent saw a
+    spinner (found on the first live try, 30 November 2026). CONTRACT.md, "How the studio's browser
+    uses it": the context has the browser's local-network permission for the project's own origin."""
+    pid = project["id"]
+    workspace = studio.store.workspace(pid)
+    (workspace / "app.py").write_text(LIVE_APP)
+    (workspace / "studio.json").write_text(json.dumps({"run": "python3 app.py", "restart": "never"}))
+    await studio.sync_app(pid)
+    await wait_for(lambda: studio.app(pid).state == "running")
+    for whom in (ME, None):                     # with the person's sign-in allowed, and as nobody
+        shown = await look(studio, pid, whom=whom, wait_ms=1500)
+        assert "socket: open" in shown["text_start"], shown["text_start"]
+        assert "stream: hello" in shown["text_start"], shown["text_start"]
+
+
+@needs_browser
+async def test_on_a_shared_studio_a_look_carries_only_its_persons_sign_in(client, studio, project, caplog):
+    """Each person's own (CONTRACT.md, "On a shared studio: each person's own"), in a real browser:
+    with A's sign-in kept, a look for B, or for nobody, is exactly as if A had none."""
+    caplog.set_level(logging.DEBUG)
+    pid, a, b = project["id"], "person.a@example.com", "person.b@example.com"
+    await with_app(studio, pid)
+    await person_signs_in(project)                     # the app sets its cookie (names recorded)
+    studio.settings.shared = True
+    try:
+        studio.sessions.consent.set(pid, [a, b])
+        scope = {"type": "http", "method": "GET", "path": "/", "state": {"gate_email": a},
+                 "headers": [(k.encode(), v.encode()) for k, v in page_load(f"sid={COOKIE}").items()]}
+        studio.sessions.note_request(pid, scope)        # A's page load, as the gate signed it in
+        for whom in (signin.Whom(b), None, signin.Whom("")):
+            other = await look(studio, pid, whom=whom)
+            assert "Sign in" in other["text_start"] and other["signed_in"] is False
+            assert a not in (other["sign_in_note"] or "") and COOKIE not in (other["sign_in_note"] or "")
+        mine = await look(studio, pid, whom=signin.Whom(a))
+        assert "Welcome cookie" in mine["text_start"] and mine["signed_in"] is True
+        # A switches off: A's goes, and A's next look is not signed in either.
+        studio.sessions.consent.set(pid, [b])
+        studio.sessions.forget_person(pid, signin.Whom(a))
+        again = await look(studio, pid, whom=signin.Whom(a))
+        assert "Sign in" in again["text_start"] and again["signed_in"] is False
+        logged = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith(("studio2", "uvicorn")))
+        assert COOKIE not in logged and a not in logged and b not in logged
+    finally:
+        studio.settings.shared = False
 
 
 @needs_browser
@@ -533,24 +636,24 @@ def test_only_cookies_the_app_set_are_kept_and_replayed_as_it_set_them(tmp_path)
     assert set(written) == {"sid", "sub"} and written["sub"]["path"] == "/app"     # the default path of /app/login
     assert "v" not in json.dumps(written).replace('"', " ").split() and "w" not in json.dumps(list(written.values()))
 
-    sessions._take_cookies("p_1", b"sid=1; sub=2; other=3", "/app/x")
-    assert dict(sessions._person["p_1"].cookies) == {"sid": "1", "sub": "2"}       # never `other`
-    cookies = {c["name"]: c for c in sessions.plan("http://127.0.0.1:8201/").cookies()}
+    sessions._take_cookies("p_1", "", b"sid=1; sub=2; other=3", "/app/x")
+    assert dict(sessions._person[("p_1", "")].cookies) == {"sid": "1", "sub": "2"}       # never `other`
+    cookies = {c["name"]: c for c in sessions.plan("http://127.0.0.1:8201/", ME).cookies()}
     assert cookies["sid"]["httpOnly"] is True and cookies["sid"]["sameSite"] == "Strict"
     assert cookies["sub"]["path"] == "/app" and cookies["sub"]["httpOnly"] is False
     # The bridge's report and a page load at / do not carry `sub` (its path does not cover them): kept.
-    sessions._take_cookies("p_1", b"sid=1", signin.REPORT_PATH)
-    sessions._take_cookies("p_1", b"sid=4", "/")
-    assert dict(sessions._person["p_1"].cookies) == {"sid": "4", "sub": "2"}
+    sessions._take_cookies("p_1", "", b"sid=1", signin.REPORT_PATH)
+    sessions._take_cookies("p_1", "", b"sid=4", "/")
+    assert dict(sessions._person[("p_1", "")].cookies) == {"sid": "4", "sub": "2"}
     # A page load on a path it covers, without it: the app or the browser dropped it.
-    sessions._take_cookies("p_1", b"sid=4", "/app")
-    assert dict(sessions._person["p_1"].cookies) == {"sid": "4"}
+    sessions._take_cookies("p_1", "", b"sid=4", "/app")
+    assert dict(sessions._person[("p_1", "")].cookies) == {"sid": "4"}
     # The app deletes `sid` in an answer to the person's browser: dropped; one to the studio's own: not.
     sessions.note_set_cookies("p_1", {"path": "/logout", "headers": [(signin.MARKER.encode(), sessions.secret.encode())]},
                               ["sid=; Path=/; Max-Age=0"])
-    assert dict(sessions._person["p_1"].cookies) == {"sid": "4"}
+    assert dict(sessions._person[("p_1", "")].cookies) == {"sid": "4"}
     sessions.note_set_cookies("p_1", {"path": "/logout", "headers": []}, ["sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
-    assert sessions._person["p_1"].cookies == []
+    assert sessions._person[("p_1", "")].cookies == []
     # The names outlive the studio: a new one reads them back.
     again = signin.Sessions(lambda: False, lambda pid: {"id": pid}, lambda port: "p_1", folder=lambda pid: tmp_path / pid)
     assert set(again.names("p_1")) == {"sid", "sub"}
@@ -559,8 +662,8 @@ def test_only_cookies_the_app_set_are_kept_and_replayed_as_it_set_them(tmp_path)
 def test_cookies_the_app_never_set_are_not_carried_and_the_agent_is_told(tmp_path):
     (tmp_path / "p_1").mkdir()
     sessions = signin.Sessions(lambda: False, lambda pid: {"id": pid}, lambda port: "p_1", folder=lambda pid: tmp_path / pid)
-    sessions._take_cookies("p_1", f"theirs={COOKIE}".encode(), "/")      # a static page, or another app's cookie
-    plan = sessions.plan("http://127.0.0.1:8201/")
+    sessions._take_cookies("p_1", "", f"theirs={COOKIE}".encode(), "/")      # a static page, or another app's cookie
+    plan = sessions.plan("http://127.0.0.1:8201/", ME)
     assert plan.person is None and plan.storage_state() is None and "never set" in plan.note
 
 
@@ -570,7 +673,7 @@ async def test_a_static_project_keeps_no_cookies_but_its_storage(client, studio,
         await web.get(project["preview_url"], headers=page_load(f"sid={COOKIE}"))
         await web.post(origin + signin.REPORT_PATH, headers={**report_headers(origin), "cookie": f"sid={COOKIE}"},
                        content=json.dumps({"local": [["token", TOKEN]]}))
-    plan = studio.sessions.plan(origin + "/")
+    plan = studio.sessions.plan(origin + "/", ME)
     assert plan.person is not None and plan.person.cookies == [] and plan.person.local == [("token", TOKEN)]
     assert not (studio.store.dir(pid) / signin.NAMES_FILE).exists()
 
@@ -583,16 +686,16 @@ class FakeContext:
 async def test_a_look_that_ends_after_its_project_was_forgotten_keeps_nothing():
     alive = {"p_1": True}
     sessions = signin.Sessions(lambda: False, lambda pid: {"id": pid} if alive.get(pid) else None, lambda port: "p_1")
-    plan = sessions.plan("http://127.0.0.1:8201/")
+    plan = sessions.plan("http://127.0.0.1:8201/", ME)
     sessions.forget("p_1")                                       # deleted, or its data forgotten, mid-look
     await sessions.keep(plan, FakeContext(), None)
     assert sessions.holds("p_1")["kept"] is False
-    plan = sessions.plan("http://127.0.0.1:8201/")
+    plan = sessions.plan("http://127.0.0.1:8201/", ME)
     alive["p_1"] = False
     await sessions.keep(plan, FakeContext(), None)
     assert sessions.holds("p_1")["kept"] is False
     alive["p_1"] = True
-    await sessions.keep(sessions.plan("http://127.0.0.1:8201/"), FakeContext(), None)
+    await sessions.keep(sessions.plan("http://127.0.0.1:8201/", ME), FakeContext(), None)
     assert sessions.holds("p_1")["kept"] is True
 
 
