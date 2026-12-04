@@ -40,8 +40,10 @@ SEEDED = "__studio2_seeded"           # sessionStorage: the person's entries wer
 LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 ACCESS_COOKIE = "studio2_access"      # access.COOKIE: the studio's own, never the app's
 GATE_COOKIE = "CF_Authorization"      # the gate's own cookie: never the app's either
+PAGE_COOKIE = "studio2_page"          # access.PAGE_COOKIE: the studio's pass at a page's own address
+STATE_COOKIE = "studio2_state"        # access.STATE_COOKIE: the browser's own mark for getting that pass
 GATE_HEADER = "cf-access-jwt-assertion"   # the gate's header when none is configured (access.Gate)
-NOT_THE_APPS = (ACCESS_COOKIE, GATE_COOKIE)
+NOT_THE_APPS = (ACCESS_COOKIE, GATE_COOKIE, PAGE_COOKIE, STATE_COOKIE, "__Host-" + PAGE_COOKIE, "__Host-" + STATE_COOKIE)
 PEOPLE_LIMIT = 50                     # people with the option on, per project, on a shared studio
 PAGE_LOADS = (b"document", b"iframe", b"frame")
 SITES = (b"same-origin", b"same-site", b"none")
@@ -210,6 +212,16 @@ def parse_cookies(header: str) -> list[tuple[str, str]]:
             continue
         out[name] = value.strip()
     return list(out.items())
+
+
+_OWN_NAMES = frozenset(name.lower() for name in NOT_THE_APPS)
+
+
+def sets_studios_own(set_cookie: str) -> bool:
+    """A Set-Cookie value that would set a cookie the studio's own code reads. A browser sends a
+    cookie set with no name (`=name=value`) exactly as one named `name`, so that counts too."""
+    first = set_cookie.split(";", 1)[0].strip().lstrip("=").strip()
+    return first.partition("=")[0].strip().lower() in _OWN_NAMES
 
 
 def without_access_cookie(header: bytes) -> bytes:

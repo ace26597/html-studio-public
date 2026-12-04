@@ -229,6 +229,9 @@ class Settings:
     # Names for project pages behind an address that carries one port (STUDIO2_PAGE_HOSTS):
     # {port: name}, and under None the name with {port} for every other port. See access.page_hosts.
     page_hosts: dict | None = None
+    # The studio's own address, when it signs people in at its pages' addresses itself
+    # (STUDIO2_PAGE_PASS; CONTRACT.md, "One sign-in for the studio and every page").
+    page_pass: str | None = None
     app_model_daily_usd: float = 2.0   # what one project's back end may spend on models per day (STUDIO2_APP_MODEL_DAILY_USD)
     # How many requests may run at once over all projects (STUDIO2_MAX_TURNS; 0: no limit). A working
     # agent's processes peak near 0.8 GB (CONTRACT.md, "Room for a few requests at once").
@@ -321,6 +324,7 @@ class Settings:
         if (env.get("STUDIO2_PAGE_HOSTS") or "").strip():
             from .access import page_hosts
             settings.page_hosts = page_hosts(env["STUDIO2_PAGE_HOSTS"])
+        settings.page_pass = (env.get("STUDIO2_PAGE_PASS") or "").strip().rstrip("/") or None
         gate_keys = (env.get("STUDIO2_GATE_KEYS") or "").strip()
         gate_audience = tuple(a.strip() for a in (env.get("STUDIO2_GATE_AUDIENCE") or "").split(",") if a.strip())
         if gate_keys or gate_audience:

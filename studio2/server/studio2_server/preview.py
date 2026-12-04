@@ -642,6 +642,10 @@ class PreviewApp:
         own = {upstream_host.lower(), *(f"{name}:{port}" for name in LOOPBACK_NAMES)}
         out = []
         for name, value in headers:
+            if name == b"clear-site-data":
+                # It would clear the whole site's cookies in this browser: the person's sign-in at
+                # the studio and at every other page with it. An app clears its own cookies itself.
+                continue
             if host and name in (b"location", b"content-location"):
                 text = value.decode("latin-1")
                 match = re.match(r"(?:https?:)?//([^/?#]*)", text, re.I)
@@ -649,6 +653,10 @@ class PreviewApp:
                     value = f"{scope.get('scheme', 'http')}://{host}{text[match.end():]}".encode("latin-1")
             elif name == b"set-cookie":
                 parts = value.decode("latin-1").split(";")
+                if signin.sets_studios_own(parts[0]):
+                    # The studio's own cookies are never the app's to set either: with one it could
+                    # put another person's pass in this browser.
+                    continue
                 kept = [part for part in parts[1:] if not (
                     part.strip().lower().startswith("domain=")
                     and part.split("=", 1)[1].strip().lstrip(".").lower() in LOOPBACK_NAMES)]

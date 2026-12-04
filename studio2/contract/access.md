@@ -66,7 +66,8 @@ that is not plainly local is refused with 403.
   counts as any one part in front of the rest). They change nothing for a studio opened directly:
   loopback and private-network addresses keep their ports. The access cookie belongs to one host,
   so the key sign-in on the studio's name does not carry over to a page's name: use a gate (next
-  item), whose token arrives with every request. An entry that is not `<port>=<name>` or
+  item), whose token arrives with every request, or let the studio vouch for the person at its
+  page names ("One sign-in for the studio and every page"). An entry that is not `<port>=<name>` or
   `*=<name with {port}>` stops the server from starting.
 - **A page with its own name that shows nothing in the studio.** A gate keeps its sign-in per
   name, and its sign-in page refuses to be shown inside another page, so a project page whose
@@ -478,6 +479,82 @@ studio now does that trip itself.
   with the page in its frame. Otherwise the notice is shown as before, and its button makes the
   same trip instead of opening a second tab.
 - Not through a gate (a port on the same host), nothing here applies.
+- With `STUDIO2_PAGE_PASS` the gate is not in front of the page addresses at all and no trip is
+  made ("One sign-in for the studio and every page").
+
+# One sign-in for the studio and every page
+
+Behind a gate, every page address had a sign-in of its own at the gate ("A page with its own
+address signs in by itself"): a trip per address and per device, and the gate's own sign-in
+screen whenever the gate no longer remembered the person. With `STUDIO2_PAGE_PASS` the gate
+stands in front of the studio's own address only, and the studio itself lets a signed-in person
+into its pages.
+
+- **The setting.** `STUDIO2_PAGE_PASS=<the studio's own address>` (for example
+  `https://studio.example.com`): where a page's address sends a browser it does not know. It
+  needs `STUDIO2_PAGE_HOSTS`. The address must be an `https://` address with nothing after the
+  name, the name one the studio answers to and not a page's own. Otherwise the server does not
+  start (without https nothing keeps one page from setting another page's cookies). Whatever is
+  in front must then pass requests for the page names on without a sign-in of its own; the
+  studio's own name stays behind the gate. Whatever scheme a request claims, every address the
+  studio sends a browser to is https, every cookie is `Secure`, and nothing is given for an
+  `http://` address.
+- **A pass** is the cookie `__Host-studio2_page` on a page's own address (the prefix means only
+  that one address can set it: no `Domain`, `Path=/`, `Secure`); HttpOnly, SameSite=Lax. The studio signs it with a key it makes when it starts and keeps nowhere: not the
+  access key (which never says who someone is), and nothing a file or the environment holds. It
+  names that one address, the email the gate signed the person in with at the studio ("" when
+  none), and when it ends: with the sign-in it was given for (the expiry in the gate's token),
+  and after 30 days at the latest. A request on a page port, HTTP or WebSocket, sent to a page
+  name with a pass that verifies for that name is signed in as the person the pass names: what
+  the gate's token decides on a page port (whose sign-in a page load carries, key files for the
+  owner only) the pass decides the same way. When a request carries two passes that verify and
+  name different people, it is signed in as nobody. A pass is read on page ports only, never on
+  the studio's own port. Restarting the studio ends every pass; the next page load gets a new one
+  the same way, with no screen (until then a page left open has its own requests refused).
+- **Getting one, with no screen.**
+  - A page port that gets a page request (`GET`, asking for HTML) sent to a page name, with no
+    pass that verifies, answers 302 to `<the studio's address>/page-pass?to=<the address asked
+    for>&state=<mark>`. It gives the browser a **state** of its own in the same answer (the cookie
+    `__Host-studio2_state`; HttpOnly, SameSite=Lax, ten minutes; a browser that already holds one
+    uses it and is not given another): `mark` is the SHA-256 of it, so the state itself never
+    travels in an address. Any other request there without a pass: 401 `access_denied`; a
+    WebSocket is closed with 4401. The project's app is not contacted.
+  - `GET /page-pass?to=<address>&state=<mark>` on the studio's port, from a request that is signed
+    in (the gate, the key cookie, or local): when `to` is an address with the studio's scheme and
+    no port whose name is a page name of this studio (one in `STUDIO2_PAGE_HOSTS`, or its `{port}`
+    name with a number in that place), `state` is 64 hex digits, and the request is a page load
+    (`Sec-Fetch-Dest` is `document`, `iframe` or `frame`, or the browser sends no such header):
+    302 to `<scheme>://<that name>/__studio/enter?ticket=<ticket>&to=<the path and query of to>`.
+    Anything else → 400. A ticket is signed like a pass and names the same things and the mark;
+    it lasts 60 seconds and is not a pass.
+  - `GET /__studio/enter?ticket=…&to=…` on a page port, answered before anything else and never
+    passed to the project's app. `to` is used when it is a path on this address, `/` otherwise.
+    With a ticket that verifies for the name it was sent to:
+    - from a browser that already holds a pass that verifies here: 302 to `to`, nothing is set
+      (another frame of the same browser got there first);
+    - from the browser that holds the state whose mark the ticket carries: it sets the pass,
+      takes the state away (so a mark someone read in an address or a log is good for nothing
+      afterwards) and answers 302 to `to`;
+    - from a browser that holds another state (two frames that began at once, or a link someone
+      else made and passed on): 302 to `to`, nothing is set. The page begins again with the state
+      that browser holds, and the person gets their own pass.
+    With any other ticket, or from a browser that holds no state at all (cookies blocked, a link
+    made elsewhere, a sign-in at the gate that took more than ten minutes): 403 and a short page
+    that says so, with a link to `to` to try again and one to the studio. That page never
+    redirects, so nothing goes round, whatever a browser keeps or does not keep.
+  So the frame in the studio, and the page's address typed into a tab, load after two redirects
+  the person does not see. A person who is not signed in at the studio meets the gate there,
+  once for a device.
+- **Never the app's.** The pass and the state are taken out of the `Cookie` header before a
+  request or a WebSocket reaches the project's app, like the studio's access cookie, and are
+  never among the cookies the studio records or uses for a look. An app's answer that sets a
+  cookie under one of the studio's own names (the pass, the state, the access cookie, the
+  gate's; in any letter case, and also set with no name, which a browser sends back the same
+  way) passes on without that cookie, and without a `Clear-Site-Data` header, which would end the
+  person's sign-in at the studio and at every page. The ticket never reaches the app.
+- **`GET /api/health`: `page_sign_in` is false** with this setting. The interface then makes no
+  trip to the page's address; the frame gets there by itself.
+- Without the setting, nothing here applies.
 
 # What an agent's shell may not reach
 

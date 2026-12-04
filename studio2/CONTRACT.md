@@ -15,7 +15,7 @@ To add a section: put it in the area's file under `contract/`, then run
 
 - [Core](contract/core.md): 9 sections
 - [Library](contract/library.md): 7 sections
-- [Access and safety](contract/access.md): 8 sections
+- [Access and safety](contract/access.md): 9 sections
 - [Apps](contract/apps.md): 4 sections
 - [Models, setup and cost](contract/models.md): 3 sections
 - [Output and checking](contract/output.md): 10 sections
@@ -211,6 +211,7 @@ To add a section: put it in the area's file under `contract/`, then run
 - [Which code a studio is running](contract/core.md#which-code-a-studio-is-running)
 - [The owner of a shared studio](contract/access.md#the-owner-of-a-shared-studio)
 - [A page with its own address signs in by itself](contract/access.md#a-page-with-its-own-address-signs-in-by-itself)
+- [One sign-in for the studio and every page](contract/access.md#one-sign-in-for-the-studio-and-every-page)
 - [Files are dropped on the chat, nowhere else](contract/interface.md#files-are-dropped-on-the-chat-nowhere-else)
 - [A picture in the page opens large](contract/interface.md#a-picture-in-the-page-opens-large)
 - [Long pasted text becomes an attachment](contract/interface.md#long-pasted-text-becomes-an-attachment)

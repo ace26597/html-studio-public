@@ -22,6 +22,7 @@ layout, running from source, tests, every setting, and the rules.
 | `tools/demo-video/` | The scripts that recorded [`docs/demo/`](docs/demo/) ([how](tools/demo-video/README.md)) |
 | `tools/model-comparison/` | The same job given to many models and checked in a browser: the brief, the data, the runner, the grader, the page builder and one run's results ([how](tools/model-comparison/README.md)) |
 | `tools/counts.py` | Prints how many studio tools, skills, sub-agents, examples and templates there are, and how many server and interface tests are collected, read from the code (collects, runs nothing) |
+| `tools/door-check/` | A real-browser check of "one sign-in for the studio and every page": a throwaway studio behind a stand-in for a gate and a tunnel, and a browser that signs in once, makes a project and must see its page with no second screen (`run.sh`; nothing is installed or released) |
 | `tools/prices/` | Writes `library/model-prices.json`, the price list behind a figure the studio works out itself, from OpenRouter's public model list |
 | `../docs/` | The site: the [guide](../docs/index.html), the [benchmarks page](../docs/benchmarks/index.html) and the interactive model comparison. Static files, served as they are: by the public copy's host as a web site, and by the studio itself under `/site/`, linked from the projects page |
 | `screenshots/` | Five screenshots from the first step, taken with the scripted agent |

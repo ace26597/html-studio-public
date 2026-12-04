@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import hmac
+import secrets
 import html
 import socket
 import subprocess
@@ -272,6 +273,7 @@ class Gate:
         self.fetched = self.tried = float("-inf")
         self.accepted: dict[str, float] = {}     # token → the time (wall clock) until which it needs no new check
         self.emails: dict[str, str] = {}       # an accepted token → the email it carried
+        self.ends: dict[str, float] = {}       # an accepted token → when the gate's sign-in ends (its `exp`)
         self.lock = asyncio.Lock()
 
     async def _key(self, kid: str):
@@ -300,6 +302,11 @@ class Gate:
         token = headers.get(self.header, b"").decode("latin-1").strip()
         return self.emails.get(token, "") if token in self.accepted else ""
 
+    def until(self, headers: dict) -> float | None:
+        """When the sign-in in a token `accepts` has just passed ends (a page's pass ends with it)."""
+        token = headers.get(self.header, b"").decode("latin-1").strip()
+        return self.ends.get(token) if token in self.accepted else None
+
     async def accepts(self, headers: dict) -> bool:
         token = headers.get(self.header, b"").decode("latin-1").strip()
         if not token or len(token) > 8192:
@@ -308,7 +315,8 @@ class Gate:
         if until is not None:
             if time.time() < until:
                 return True
-            self.accepted.pop(token, None)
+            for kept in (self.accepted, self.emails, self.ends):
+                kept.pop(token, None)
         try:
             import jwt
             head = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
@@ -324,7 +332,9 @@ class Gate:
         if len(self.accepted) >= self.REMEMBER:
             self.accepted.clear()
             self.emails.clear()
+            self.ends.clear()
         self.accepted[token] = min(float(claims["exp"]), time.time() + 60)
+        self.ends[token] = float(claims["exp"])
         email = claims.get("email")
         self.emails[token] = email.strip().lower() if isinstance(email, str) and "@" in email else ""
         # Through the server's own logger, so the line is in the studio's log beside the requests.
@@ -396,13 +406,225 @@ def page_host_for(port: int, pages: dict | None) -> str | None:
     return pattern.replace("{port}", str(port)) if pattern else None
 
 
-def cookie_value(scope) -> str | None:
-    raw = dict(scope.get("headers") or []).get(b"cookie", b"").decode("latin-1")
+def cookie_values(scope, wanted: str) -> list[str]:
+    """Every value the request carries under one cookie name, in the order sent (a browser sends
+    two when the same name was set for two paths)."""
+    raw = b"; ".join(value for name, value in scope.get("headers") or [] if name == b"cookie").decode("latin-1")
+    found = []
     for part in raw.split(";"):
         name, _, value = part.strip().partition("=")
-        if name == COOKIE:
-            return value
-    return None
+        if name == wanted:
+            found.append(value)
+    return found
+
+
+def cookie_value(scope) -> str | None:
+    found = cookie_values(scope, COOKIE)
+    return found[0] if found else None
+
+
+# -- one sign-in for the studio and every page -------------------------------------------------
+PAGE_COOKIE = "studio2_page"          # the pass, on a page's own address; never the app's (session.NOT_THE_APPS)
+STATE_COOKIE = "studio2_state"        # this browser's own mark for the way in: a ticket works only where it is
+HOST_ONLY = "__Host-"                 # in front of both over https: only that one address can set them
+PASS_PATH = "/page-pass"              # on the studio's port: gives a signed-in person a ticket for a page name
+ENTER_PATH = "/__studio/enter"        # on a page port: turns a ticket into the pass
+TICKET_SECONDS = 60
+STATE_SECONDS = 600                   # long enough to sign in at the gate on the way
+PAGE_LOADS = (b"document", b"iframe", b"frame")
+_STATE = re.compile(r"[0-9a-f]{64}")
+
+NOT_HERE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>The page's sign-in did not finish</title>
+<style>:root{{color-scheme:light dark}}body{{margin:0;min-height:100vh;display:grid;place-items:center;
+font:15px/1.5 system-ui,sans-serif;background:Canvas;color:CanvasText}}main{{width:min(34rem,88vw)}}
+h1{{font-size:1.1rem;margin:0 0 .4rem}}p{{color:GrayText;margin:0 0 .8rem}}a{{color:inherit}}</style></head><body><main>
+<h1>The page's sign-in did not finish here</h1>
+<p>That happens when the link is more than a minute old, when it was made in another browser, or when
+cookies are blocked for this address.</p>
+<p><a href="{again}">Open the page</a> to try again, or open the project from
+<a href="{home}/" target="_top" rel="noreferrer">the studio</a>.</p>
+</main></body></html>"""
+
+
+def state_mark(state: str) -> str:
+    """What travels in an address in place of a browser's state: enough to match it, not to make it."""
+    return hashlib.sha256(state.encode("ascii", "replace")).hexdigest()
+
+
+class PagePass:
+    """The studio vouches for a signed-in person at its pages' own addresses (CONTRACT.md, "One
+    sign-in for the studio and every page"). One for the whole studio: every port's guard uses it.
+
+    A ticket and a pass are the same kind of thing, `<payload>.<signature>`: the payload is JSON in
+    URL-safe base64 with what it is (`k`), the page name it is for (`h`), the email the gate signed
+    the person in with (`e`), and when it ends (`x`, seconds). A ticket also carries when the pass
+    made from it ends (`u`) and the mark of the browser it was asked for (`s`). The signature is
+    HMAC-SHA256 with a key made when the studio starts and kept nowhere: not the access key, which
+    never says who someone is, and nothing a file or the environment holds."""
+
+    def __init__(self, home: str, pages: dict):
+        self.home = home.rstrip("/")
+        # The setting decides the scheme, never a request: behind https nothing is given over http.
+        self.secure = self.home.lower().startswith("https://")
+        self.scheme = "https" if self.secure else "http"
+        self.cookie_name = (HOST_ONLY if self.secure else "") + PAGE_COOKIE
+        self.state_name = (HOST_ONLY if self.secure else "") + STATE_COOKIE
+        self.secret = secrets.token_bytes(32)
+        self.named = frozenset(name for port, name in pages.items() if port is not None)
+        pattern = pages.get(None)
+        self.pattern = re.compile("[0-9]{1,5}".join(re.escape(piece) for piece in pattern.split("{port}"))) if pattern else None
+
+    def is_page(self, name: str) -> bool:
+        """`name` (lower case, no port) is one of this studio's page names, exactly."""
+        return name in self.named or bool(self.pattern and self.pattern.fullmatch(name))
+
+    def _sign(self, payload: dict) -> str:
+        body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        body = body.rstrip(b"=").decode("ascii")
+        return body + "." + hmac.new(self.secret, body.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def read(self, value: str | None, kind: str, name: str, now: float | None = None) -> dict | None:
+        """What a ticket or pass says, or None unless this studio signed it since it started, it is
+        of this kind, it is for this page name and it has not ended."""
+        if not value or len(value) > 2048 or value.count(".") != 1:
+            return None
+        body, _, given = value.partition(".")
+        try:
+            wanted = hmac.new(self.secret, body.encode("ascii"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(given.encode("ascii"), wanted.encode("ascii")):
+                return None
+            payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        except (ValueError, UnicodeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("k") != kind or payload.get("h") != name:
+            return None
+        ends, email = payload.get("x"), payload.get("e")
+        if not isinstance(ends, (int, float)) or isinstance(ends, bool) or not isinstance(email, str):
+            return None
+        if (time.time() if now is None else now) >= ends or not self.is_page(name):
+            return None
+        return payload
+
+    def target(self, wanted: str) -> tuple[str, str] | None:
+        """`to` of /page-pass → (page name, path with its query), or None when it is not an address
+        of one of this studio's pages: the studio's own scheme, no port, nobody's name in it."""
+        if not wanted or len(wanted) > 2000 or any(ch in wanted for ch in "\r\n\t\\"):
+            return None
+        try:
+            parts = urlsplit(wanted)
+            name, port = (parts.hostname or "").lower().rstrip("."), parts.port
+        except ValueError:
+            return None
+        if parts.scheme != self.scheme or port is not None or "@" in parts.netloc or not self.is_page(name):
+            return None
+        return name, (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+    def ticket(self, name: str, email: str, until: float, mark: str, now: float | None = None) -> str:
+        """A ticket for this page name and this browser (`mark`, from state_mark)."""
+        now = time.time() if now is None else now
+        return self._sign({"k": "ticket", "h": name, "e": email, "s": mark, "x": int(now) + TICKET_SECONDS,
+                           "u": int(min(until, now + MAX_AGE))})
+
+    def states(self, scope) -> list[str]:
+        """The states this browser holds for the way in (one, unless something else set a second)."""
+        return [value for value in cookie_values(scope, self.state_name) if _STATE.fullmatch(value)]
+
+    def state(self, scope) -> tuple[str, str | None]:
+        """This browser's state for the way in → (its mark, the Set-Cookie that gives it one). One it
+        already holds is used as it is and not given again (None), so several frames of one browser
+        asking at once all match, and a state never lives longer than it was first given for."""
+        held = self.states(scope)
+        if held:
+            return state_mark(held[0]), None
+        value = secrets.token_hex(32)
+        return state_mark(value), self._state_cookie(value, STATE_SECONDS)
+
+    def _state_cookie(self, value: str, seconds: int) -> str:
+        return (f"{self.state_name}={value}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Lax"
+                + ("; Secure" if self.secure else ""))
+
+    def used(self) -> str:
+        """The Set-Cookie that takes the state away once it has let the person in: a mark someone
+        read in an address or a log is then good for nothing."""
+        return self._state_cookie("", 0)
+
+    def same_browser(self, scope, held: dict) -> bool:
+        """The ticket was asked for by this browser: it holds the state whose mark the ticket carries."""
+        mark = held.get("s")
+        return isinstance(mark, str) and any(hmac.compare_digest(state_mark(value), mark) for value in self.states(scope))
+
+    def cookie(self, held: dict, name: str, now: float | None = None) -> str | None:
+        """The Set-Cookie value that turns a ticket `read` has passed into the pass, or None when
+        the sign-in the ticket was given for has ended in the meantime."""
+        now = time.time() if now is None else now
+        until = held.get("u")
+        if not isinstance(until, (int, float)) or isinstance(until, bool) or until - now < 1:
+            return None
+        until = min(float(until), now + MAX_AGE)
+        value = self._sign({"k": "pass", "h": name, "e": held["e"], "x": int(until)})
+        return (f"{self.cookie_name}={value}; Path=/; Max-Age={int(until - now)}; HttpOnly; SameSite=Lax"
+                + ("; Secure" if self.secure else ""))
+
+    def holder(self, scope, name: str) -> dict | None:
+        """The pass this request carries for this page name, if one verifies. A value that does not
+        verify beside one that does changes nothing; two that verify for different people is nobody
+        (a pass someone else placed here must never decide who this is)."""
+        found = [held for held in (self.read(value, "pass", name) for value in cookie_values(scope, self.cookie_name))
+                 if held is not None]
+        if not found or any(held["e"] != found[0]["e"] for held in found):
+            return None
+        return found[0]
+
+
+def safe_path(wanted: str) -> str:
+    """`to` of /__studio/enter → a path on this same address, "/" for anything else."""
+    if (not wanted.startswith("/") or wanted.startswith("//") or len(wanted) > 2000
+            or any(ch in wanted for ch in "\\\r\n\t") or any(ord(ch) < 32 for ch in wanted)):
+        return "/"
+    try:
+        parts = urlsplit(wanted)
+    except ValueError:
+        return "/"
+    return wanted if not parts.scheme and not parts.netloc else "/"
+
+
+def page_pass_for(settings) -> PagePass | None:
+    """The studio's PagePass when STUDIO2_PAGE_PASS is set and has what it needs (check_page_pass
+    stops a real start that has not)."""
+    home = getattr(settings, "page_pass", None)
+    pages = getattr(settings, "page_hosts", None)
+    return PagePass(home, pages) if home and pages else None
+
+
+def check_page_pass(settings) -> None:
+    home = getattr(settings, "page_pass", None)
+    if not home:
+        return
+    stop = None
+    try:
+        parts = urlsplit(home)
+        name = (parts.hostname or "").lower().rstrip(".")
+        parts.port
+    except ValueError:
+        parts, name = None, ""
+    if (parts is None or parts.scheme not in ("http", "https") or not name or "@" in parts.netloc
+            or parts.path not in ("", "/") or parts.query or parts.fragment):
+        stop = ("STUDIO2_PAGE_PASS must be the studio's own address and nothing more, such as "
+                "https://studio.example.com.")
+    elif parts.scheme != "https":
+        stop = ("STUDIO2_PAGE_PASS must be an https:// address: without https a page could set another page's "
+                "sign-in cookies.")
+    elif not getattr(settings, "page_hosts", None):
+        stop = ("STUDIO2_PAGE_PASS lets the studio sign people in at its pages' own addresses, so it needs "
+                "STUDIO2_PAGE_HOSTS (the names of those pages).")
+    elif PagePass(home, settings.page_hosts).is_page(name):
+        stop = (f"STUDIO2_PAGE_PASS must be the studio's own address, and {name} is the name of a project's page.")
+    elif not name_allowed(parts.netloc, known_names(settings)):
+        stop = (f"STUDIO2_PAGE_PASS names {name}, which is not a name this studio answers to. Add it with "
+                f"STUDIO2_NAMES={name}.")
+    if stop:
+        raise SystemExit(stop + " Nothing was started.")
 
 
 def preview_url_for(port: int) -> str:
@@ -449,8 +671,12 @@ class AccessGuard:
     the studio itself and false for a project's preview port (which sends people there)."""
 
     def __init__(self, app, key: str | None, studio_port: int, own_login: bool = True, open_tailnet: bool = False,
-                 names: frozenset[str] = frozenset(), gate: Gate | None = None, pages: dict | None = None):
+                 names: frozenset[str] = frozenset(), gate: Gate | None = None, pages: dict | None = None,
+                 page_pass: PagePass | None = None):
         self.app, self.key, self.studio_port, self.own_login = app, key, studio_port, own_login
+        # The studio vouches for a signed-in person at its page names ("One sign-in for the studio
+        # and every page"): given on the studio's port, taken on a page's.
+        self.page_pass = page_pass
         self.pages = pages                 # names of project pages behind a mapped address
         self.gate = gate                   # a gate in front whose signed token stands in for the key
         self.open_tailnet = open_tailnet   # the person chose "my tailnet is the boundary": no key for its devices
@@ -473,22 +699,51 @@ class AccessGuard:
         pages_marker = REQUEST_PAGES.set(self.pages)
         names_marker = REQUEST_NAMES.set(self.names)
         try:
+            # A page name of this studio, when the studio vouches for people there (else None).
+            page = host_name(host).rstrip(".") if self.page_pass is not None and not self.own_login else None
+            if page is not None and not self.page_pass.is_page(page):
+                page = None
+            if page is not None and scope["type"] == "http" and scope["path"] == ENTER_PATH:
+                return await self._enter(scope, send, page, scheme)     # before anything else; never the app's
             if is_local(scope) or (self.open_tailnet and is_tailnet_peer(scope)):
-                return await self.app(scope, receive, send)
+                return await self._signed_in(scope, receive, send, scheme)
             if self.gate is not None and await self.gate.accepts(headers):
                 # Who the gate signed in, for what belongs to a shared studio's owner (is_owner).
-                scope.setdefault("state", {})["gate_email"] = self.gate.email(headers)
-                return await self.app(scope, receive, send)
+                state = scope.setdefault("state", {})
+                state["gate_email"], state["gate_until"] = self.gate.email(headers), self.gate.until(headers)
+                return await self._signed_in(scope, receive, send, scheme)
+            if page is not None:
+                held = self.page_pass.holder(scope, page)
+                if held is not None:
+                    # The studio's own word for who this is, given when the gate signed them in there.
+                    scope.setdefault("state", {})["gate_email"] = held["e"]
+                    return await self.app(scope, receive, send)
             if not self.key:  # not opened up for other devices at all
                 return await self._plain(scope, send, 403, "This studio only answers on the machine it runs on.")
             if self.own_login and scope["type"] == "http" and scope["path"] == "/login":
                 return await self._login(scope, receive, send)
             given = cookie_value(scope)
             if given and hmac.compare_digest(given, self.token):
-                return await self.app(scope, receive, send)
+                return await self._signed_in(scope, receive, send, scheme)
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 4401})
             wants_page = scope["method"] == "GET" and b"text/html" in headers.get(b"accept", b"")
+            if page is not None and wants_page:
+                # No pass here yet: the studio gives one to whoever is signed in there, and sends the
+                # browser straight back. Nobody sees a screen unless the studio itself needs a sign-in.
+                # The path as the browser sent it (still encoded), so it comes back unchanged.
+                raw = scope.get("raw_path")
+                asked = f"{self.page_pass.scheme}://{page}" + (raw.decode("latin-1") if raw else quote(scope["path"]))
+                query = scope.get("query_string", b"").decode("latin-1")
+                if query:
+                    asked += f"?{query}"
+                if len(asked) > 1900 or self.page_pass.target(asked) is None:
+                    asked = f"{self.page_pass.scheme}://{page}/"
+                # The ticket will work only in this browser: it holds the state, the address carries its mark.
+                mark, keep = self.page_pass.state(scope)
+                place = f"{self.page_pass.home}{PASS_PATH}?to={quote(asked, safe='')}&state={mark}"
+                return await self._page(send, 302, "", ((b"location", place.encode("latin-1")),
+                                                         *(((b"set-cookie", keep.encode("latin-1")),) if keep else ())))
             if not wants_page or scope["path"].startswith("/api/"):
                 return await self._plain(scope, send, 401, "Sign in to this studio first.")
             here = f"{scheme}://{host}{scope['path']}"
@@ -505,6 +760,67 @@ class AccessGuard:
             REQUEST_MAPPED.reset(mapped_marker)
             REQUEST_PAGES.reset(pages_marker)
             REQUEST_NAMES.reset(names_marker)
+
+    async def _signed_in(self, scope, receive, send, scheme: str):
+        """A request that may come in. On the studio's own port one path is answered here: the
+        ticket for a page name ("One sign-in for the studio and every page")."""
+        if (self.page_pass is not None and self.own_login and scope["type"] == "http"
+                and scope["path"] == PASS_PATH):
+            return await self._give(scope, send, scheme)
+        return await self.app(scope, receive, send)
+
+    async def _page(self, send, status: int, body: str, headers: tuple = ()):
+        await send({"type": "http.response.start", "status": status, "headers": [
+            (b"content-type", b"text/html; charset=utf-8" if body.startswith("<!doctype") else b"text/plain; charset=utf-8"),
+            (b"cache-control", b"no-store"), (b"referrer-policy", b"no-referrer"),
+            (b"x-content-type-options", b"nosniff"), *headers]})
+        await send({"type": "http.response.body", "body": body.encode("utf-8")})
+
+    async def _give(self, scope, send, scheme: str):
+        """GET /page-pass?to=<a page's address>&state=<the browser's mark> from a signed-in request →
+        a ticket, at that page. Only for a page load (a frame or a tab going there), never for a
+        picture or a script a page asks for: those have no business with a ticket."""
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        mark = (query.get("state") or [""])[0]
+        kind = dict(scope.get("headers") or []).get(b"sec-fetch-dest")      # absent in an old browser
+        target = self.page_pass.target((query.get("to") or [""])[0])
+        if (scope["method"] != "GET" or target is None or not _STATE.fullmatch(mark)
+                or (kind is not None and kind.strip().lower() not in PAGE_LOADS)):
+            return await self._page(send, 400, "That is not the address of a page of this studio.")
+        name, path = target
+        state = scope.get("state") or {}
+        until = state.get("gate_until")
+        ticket = self.page_pass.ticket(name, str(state.get("gate_email") or ""),
+                                       float(until) if until else float("inf"), mark)
+        place = f"{self.page_pass.scheme}://{name}{ENTER_PATH}?ticket={ticket}&to={quote(path, safe='')}"
+        await self._page(send, 302, "", ((b"location", place.encode("latin-1")),))
+
+    async def _enter(self, scope, send, page: str, scheme: str):
+        """GET /__studio/enter?ticket=…&to=… on a page port → the pass, then the page asked for."""
+        passes = self.page_pass
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        back = quote(safe_path((query.get("to") or ["/"])[0]), safe="/?&=%#:;,+@!$'()*~-._")
+        onward = (b"location", back.encode("latin-1"))
+        held = passes.read((query.get("ticket") or [""])[0], "ticket", page) if scope["method"] == "GET" else None
+        if held is not None and passes.holder(scope, page) is not None:
+            # Already let in here (another frame of this browser got there first): nothing to set.
+            return await self._page(send, 302, "", (onward,))
+        if held is not None and passes.same_browser(scope, held):
+            cookie = passes.cookie(held, page)
+            if cookie is not None:
+                # The state has done its work: it goes, so its mark cannot be used a second time.
+                return await self._page(send, 302, "", (onward, (b"set-cookie", cookie.encode("latin-1")),
+                                                        (b"set-cookie", passes.used().encode("latin-1"))))
+        elif held is not None and passes.states(scope):
+            # A ticket asked for with another state than this browser holds now: two frames that
+            # began at once, or a link someone else made. Nothing is set; the page begins again
+            # with the state this browser really holds, and gets this person's own pass.
+            return await self._page(send, 302, "", (onward,))
+        # A ticket that is no good, or a browser that holds no state at all (cookies blocked, a link
+        # made elsewhere, a sign-in that took too long). Said in a page that goes nowhere by itself:
+        # a redirect here could go round forever.
+        await self._page(send, 403, NOT_HERE_PAGE.format(home=html.escape(passes.home, quote=True),
+                                                         again=html.escape(back, quote=True)))
 
     async def _plain(self, scope, send, status: int, message: str):
         if scope["type"] == "websocket":

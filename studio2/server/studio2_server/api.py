@@ -281,7 +281,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(OriginGuard, allowed=settings.allowed_origins)
     app.add_middleware(AccessGuard, key=settings.access_key, studio_port=settings.port,
                        open_tailnet=settings.open_tailnet, names=studio.names, gate=studio.gate,
-                       pages=settings.page_hosts)  # outermost
+                       pages=settings.page_hosts, page_pass=studio.page_pass)  # outermost
 
     handlers = {
         ApiError: lambda exc: error(exc.status, exc.code, exc.message),
@@ -379,7 +379,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "owner": owner(request),
                 # Whether this request has a person whose app sign-in the agent may use (session.py).
                 "person": not settings.shared or bool(person(request)),
-                "page_sign_in": True,       # every page port answers /__studio/here.gif and /__studio/back
+                # Every page port answers /__studio/here.gif and /__studio/back, for the trip a page with
+                # its own address makes to the gate. Not when the studio signs people in there itself:
+                # then the frame gets in with no trip ("One sign-in for the studio and every page").
+                "page_sign_in": studio.page_pass is None,
                 "site": (settings.site_dir / "index.html").is_file(),
                 "build": await asyncio.to_thread(studio.build.view),
                 "transcription": {"available": voice.reason() is None, "reason": voice.reason()},

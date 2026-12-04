@@ -18,7 +18,7 @@ from . import effort
 from . import attach as attaching
 from . import context as contexts
 from . import workspace as ws
-from .access import AccessGuard, gate_for, is_owner, known_names, preview_url_for
+from .access import AccessGuard, gate_for, is_owner, known_names, page_pass_for, preview_url_for
 from .apps import Apps, read_config
 from .config import REPO_ROOT, Settings, known_studios, model_gateway, now_iso
 from .datasources import KINDS as DATA_KINDS
@@ -106,9 +106,11 @@ class Studio:
                                  # Who has the option on: the studio's own file, outside every project folder.
                                  consent=Consent(settings.data_dir / CONSENT_FILE))
         self.gate = gate_for(settings)       # one for every port: it keeps the gate's keys
+        # One for every port too: the studio's port gives a page's pass, the page's port takes it.
+        self.page_pass = page_pass_for(settings)
         self.previews = Previews(settings.hosts, tls=settings.tls, guard=lambda app: AccessGuard(
             app, settings.access_key, settings.port, own_login=False, open_tailnet=settings.open_tailnet,
-            names=self.names, gate=self.gate), sessions=self.sessions,
+            names=self.names, gate=self.gate, page_pass=self.page_pass), sessions=self.sessions,
             # Key files are never served to a guest of a shared studio (CONTRACT.md, "What a guest may not do").
             hide_keys=lambda scope: bool(settings.shared) and not is_owner(scope, settings),
             gate_header=self.gate.header.decode("latin-1") if self.gate else None)
