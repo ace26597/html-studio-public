@@ -552,23 +552,113 @@ The project's files, less what is left out above, plus:
   by looking for the `STUDIO_*` names in the app's files.
 - for an app, `run.sh`: sets `PORT` (8000 unless given) and runs the `run` command of
   `studio.json`, unchanged.
+- for a page, the light and dark switch on each page that has two looks, with the prepared copies
+  of its stylesheets ("The light and dark switch").
 
 Not available for a project brought in from a folder on this computer (it has its own
 repository; **Everything** still works).
+
+## The light and dark switch
+
+A page the studio makes follows the device: light on a light device, dark on a dark one (its styles
+use `prefers-color-scheme`). Outside the studio the person who opens the file may want the other
+look, so an exported page carries a small switch.
+
+- **What gets one:** each page of **One HTML file**, and each page of **A folder to host** (a
+  project without a back end), that has two looks: a rule for `prefers-color-scheme` in its styles
+  (its own, or a stylesheet of the project it loads, the ones those `@import` included), a `media`
+  attribute that names it (the two pictures of a diagram), `color-scheme: light dark` or the
+  `light-dark()` function, or a script
+  that asks about it with `matchMedia` or carries such a rule. The words alone, in the page's text
+  or in a script, do not count. A page with one look gets none. A page that seems to have a switch
+  of its own (`data-theme`, `data-color-scheme`, `data-bs-theme`, or a name such as `theme-toggle`
+  or `toggleTheme` in its tags, styles or scripts) gets none either. `theme.reason` says which. An
+  app's folder and **Everything** are never changed.
+- **The switch:** a round button fixed at the top right of the page (36 px; a sun in the dark look,
+  a moon in the light one, named "Switch to light mode" or "Switch to dark mode"), not printed. It
+  sits beside the page's `<body>`, as a child of the root element and in a shadow root of its own:
+  the page's styles cannot change it, and the page's own rules and scripts never meet it (`body >
+  :last-child`, the number of the body's children, a script that writes the body anew). When a
+  link, a control or words of the page are already at the top right, it takes the first free corner
+  instead (bottom right, bottom left, top left; the top right when none is free). That is looked at
+  when the page has loaded and when the window changes size, never while the page scrolls. One
+  press flips the look. The choice is remembered on that device (`localStorage`, one key per
+  project: every page of an exported folder, and a later export of the same project, share it); a
+  press that returns to the look the file starts in forgets it.
+- **Where the file starts (`start`):** `auto` (the default) is the device's setting, as in the
+  studio. `light` or `dark` is that look on every device, until the person presses the switch.
+- **How the look is changed.** Nothing of the page is rewritten or copied for it. The switch is one
+  script, first in the page's head (after a `<meta charset>` that leads the head, which a browser
+  looks for in the first 1,024 bytes of a file):
+  - in every style sheet the page can read (each `<style>`, and a stylesheet served from the page's
+    own site), each `@media` rule and `@import` that names `prefers-color-scheme` has that one
+    condition replaced: by `(min-width:0px)`, always true, for the look that is on, and by
+    `(max-width:0px)` for the other. The rest of the condition is kept, so
+    `(prefers-color-scheme: dark) and (min-width: 600px)` still needs the width. Rules inside
+    `@supports`, `@layer` or another rule are found too;
+  - a `media` attribute that names it (`<source>` in a `<picture>`, `<link>`, `<style>`, `<meta>`)
+    gets the same replacement;
+  - a `color-scheme` that names both looks (`light dark`), in whichever rule declares it, is set to
+    the look that is on, so form controls, scroll bars and `light-dark()` follow. The root is given
+    it too when only the meta tag, or a stylesheet the page cannot read, asked for both;
+  - `matchMedia()` answers for the look that is on when asked about `prefers-color-scheme`, and
+    its `change` listeners are called on a switch;
+  - the root element carries `data-studio-theme="light"` or `"dark"` while a look is forced.
+- **What was drawn once.** A page that asked and does not listen, or that draws on a `<canvas>` and
+  does not listen, would keep the old colours in what it drew. It is loaded again after the switch
+  when the reader has done nothing in it yet (no click, key or typing) and the choice is
+  remembered. Once the reader has done something, a small **Reload** button appears beside the
+  switch instead and the reader decides: nothing they typed or did is lost without their asking.
+  When the browser keeps no choice (storage is off), a reload would bring the other look back, so
+  neither happens and what was drawn keeps its colours.
+- **Other windows.** A page shown inside another (`<iframe>`) asks the page around it; when that
+  one is of the same export (it answers with the same key), the inner page has no button of its own
+  and follows it. Only pages that asked are told of a press. Another tab with the same report
+  follows too.
+- **A folder opened from a double click.** A browser does not let a page opened from a file read
+  the rules of a stylesheet next to it. So in the folder, each stylesheet of the project (a `.css`
+  file) that a page with a switch loads, and that has a rule for `prefers-color-scheme` or a
+  `color-scheme` naming both looks (itself or through a local `@import`), gets two prepared copies
+  next to it: `<name>.studio-light.css` and
+  `<name>.studio-dark.css`. Each is the same file with the condition replaced as above, a
+  `color-scheme` that names both set to that look, and its local `@import`s pointing at the copies
+  of the stylesheets they load. The stylesheet's own link stays as it was; the switch writes the
+  two copies into the page right after it, as the page is read, and only one of the three is on.
+  Written in that way they hold the page's scripts back until they have loaded, as the stylesheet
+  does, so a script that draws once at load sees the look that is on. With scripts off the page is
+  as it was: its own stylesheet, the device's look. A `<style>` that `@import`s such a stylesheet
+  has the imports that lead it turned into `<link>`s right before it, in the same order (an
+  imported stylesheet cannot be read from a file either). Only imports with nothing but space and
+  comments before them move: one written after a rule (a browser ignores it) or after an
+  `@layer a, b;`, one with `layer()` or `supports()`, and a `<style>` with a `media` of its own,
+  are left. An alternate stylesheet is left alone.
+  `EXPORT-README.md` says what the copies are. When a copy's name is already taken (in any letter
+  case) the stylesheet is left alone: it follows the switch only when the folder is served.
+- **Never changed:** a page or stylesheet that is not UTF-8, or is over 5 MB, goes into the folder
+  byte for byte, without the switch. A page that gets the switch keeps its own line ends.
+- **What cannot follow the switch:** styles loaded from another site, a stylesheet one file holds
+  as an import (written `@import url(…)` with a condition or `layer()`), styles inside a shadow
+  root, and a picture that carries its own rule
+  for `prefers-color-scheme` inside (an SVG shown with `<img>`) keep following the device; a rule a
+  script adds to a style sheet later is taken at the next press. The studio cannot tell these from
+  outside, so the dialog does not say it.
 
 ## REST
 
 | Route | Answer |
 |---|---|
-| `GET /api/projects/{id}/export?page=index.html` | `{name, app, pages, page, html, folder}`. `html`: `{available, reason, bytes, inlined, embedded: {files, bytes}, external: [host], notes: [string]}`. `folder`: `{available, reason, files, bytes, run, tools: [string], needs: [string]}` |
-| `GET /api/projects/{id}/export/page?page=index.html` | the file, `text/html`, as an attachment named after the project. 409 `export_unavailable` with the reason; 404 `unknown_page` |
-| `GET /api/projects/{id}/export/folder` | `application/zip`, as an attachment `<name>-export.zip`, written to a temporary file and sent from it (removed afterwards), like `GET …/download`, so a large project never sits in memory. 409 `export_unavailable` |
+| `GET /api/projects/{id}/export?page=index.html` | `{name, app, pages, page, html, folder}`. `html`: `{available, reason, bytes, inlined, embedded: {files, bytes}, external: [host], notes: [string], theme}`. `folder`: `{available, reason, files, bytes, run, tools: [string], needs: [string], theme}`. `theme`: `{switch, pages, reason}`: `switch` is whether a light and dark switch is added, `pages` how many pages get one, `reason` (when none does) is `one_look` or `own_switch`; for an app's folder it is `{switch: false, pages: 0, reason: "app"}` |
+| `GET /api/projects/{id}/export/page?page=index.html&start=auto` | the file, `text/html`, as an attachment named after the project. `start`: `auto`, `light` or `dark` ("The light and dark switch"); anything else is 400 `invalid_start`. 409 `export_unavailable` with the reason; 404 `unknown_page` |
+| `GET /api/projects/{id}/export/folder?start=auto` | `application/zip`, as an attachment `<name>-export.zip` (`start` as above), written to a temporary file and sent from it (removed afterwards), like `GET …/download`, so a large project never sits in memory. 409 `export_unavailable` |
 
 ## UI
 
 **Export…** in the page's menu (in place of "Download as zip") opens a dialog with the three ways,
 each with its size, what is and is not inside, and a download button; a way that is not available
-is shown with its reason. The system prompt tells the agent that the person exports from there.
+is shown with its reason. When a way adds the light and dark switch, the dialog says so and offers
+**Opens in**: the device's setting (chosen at first), light, or dark; the choice goes with both
+downloads as `start`. A page that gets no switch says why in a line of its own. The system prompt
+tells the agent that the person exports from there.
 
 # Context from this computer: folders, files and addresses
 

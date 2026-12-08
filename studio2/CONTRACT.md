@@ -142,6 +142,7 @@ To add a section: put it in the area's file under `contract/`, then run
 - [Export: take a page or an app out of the studio](contract/core.md#export-take-a-page-or-an-app-out-of-the-studio)
   - [One HTML file](contract/core.md#one-html-file)
   - [A folder to host or run](contract/core.md#a-folder-to-host-or-run)
+  - [The light and dark switch](contract/core.md#the-light-and-dark-switch)
   - [REST](contract/core.md#rest-3)
   - [UI](contract/core.md#ui-1)
 - [Keys for other services](contract/models.md#keys-for-other-services)

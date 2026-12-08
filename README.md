@@ -167,7 +167,8 @@ one out from the token counts and the model's rate and says "calculated by the s
 
 **Export** (in a page's menu) takes the work out of the studio: one HTML file with its styles,
 scripts, pictures and data inside, which opens from a double click; or a folder with a note on how
-to host it, and for an app a script that starts it. Nothing is published for you.
+to host it, and for an app a script that starts it. A page with a light and a dark look takes a small
+switch for them along, and you choose which look it opens in. Nothing is published for you.
 
 Detail: [what you can make, skills and connectors](studio2/docs/features.md) ·
 [bringing an app and making it live](studio2/docs/apps.md).

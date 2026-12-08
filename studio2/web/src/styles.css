@@ -8325,6 +8325,32 @@ a.attachment:hover {
   color: var(--text-2);
 }
 
+/* Where the exported file starts: the device's setting, light or dark. */
+.export-start {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 12px 0 0;
+}
+
+.export-start-label {
+  font-size: 13.5px;
+  font-weight: 560;
+}
+
+.export-start-hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.export-start .seg {
+  max-width: 100%;
+}
+
 .export-ways {
   display: grid;
   gap: 10px;

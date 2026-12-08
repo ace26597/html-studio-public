@@ -1175,10 +1175,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project = studio.store.get(project_id)
         return await asyncio.to_thread(exporting.describe, studio.store.workspace(project_id), project, page)
 
+    def _export_start(start: str) -> str:
+        if start not in exporting.STARTS:
+            raise ApiError(400, "invalid_start", "start is auto, light or dark.")
+        return start
+
     @app.get("/api/projects/{project_id}/export/page")
-    async def export_page(project_id: str, page: str = "index.html"):
+    async def export_page(project_id: str, page: str = "index.html", start: str = "auto"):
         project = studio.store.get(project_id)
-        built = await asyncio.to_thread(exporting.one_file, studio.store.workspace(project_id), page)
+        built = await asyncio.to_thread(exporting.one_file, studio.store.workspace(project_id), page, True,
+                                        _export_start(start), exporting.theme_key(project))
         if not built["available"]:
             unknown = (built["reason"] or "").startswith("There is no page")
             raise ApiError(404 if unknown else 409, "unknown_page" if unknown else "export_unavailable", built["reason"])
@@ -1186,15 +1192,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "content-disposition": f'attachment; filename="{_export_name(project)}.html"', "cache-control": "no-store"})
 
     @app.get("/api/projects/{project_id}/export/folder")
-    async def export_folder(project_id: str):
+    async def export_folder(project_id: str, start: str = "auto"):
         project = studio.store.get(project_id)
+        start = _export_start(start)
         # Written to a temporary file and sent from there (like the project download): a folder with a
         # large video never sits in memory whole. The file is removed once it has been sent.
         handle = tempfile.NamedTemporaryFile(prefix="studio2-export-", suffix=".zip", delete=False)
         handle.close()
         target = Path(handle.name)
         try:
-            await asyncio.to_thread(exporting.folder_zip, studio.store.workspace(project_id), project, target)
+            await asyncio.to_thread(exporting.folder_zip, studio.store.workspace(project_id), project, target, start)
         except BaseException as exc:
             target.unlink(missing_ok=True)
             if isinstance(exc, exporting.ExportUnavailable):

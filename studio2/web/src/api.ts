@@ -1,6 +1,6 @@
 import type { LibraryPlacesInfo } from "./libraryPlaces";
 import type { ServiceKey } from "./serviceKeys";
-import type { ExportOptions } from "./exportInfo";
+import type { ExportOptions, ExportStart } from "./exportInfo";
 import type { Example } from "./examples";
 import type { TurnOptions } from "./effort";
 import type { SkillImportOptions } from "./skillMaking";
@@ -325,8 +325,8 @@ export const api = {
   saveServiceKey: (name: string, key: string) => request<ServiceKey>("PUT", `/services/${enc(name)}`, { key }),
   removeServiceKey: (name: string) => request<ServiceKey>("DELETE", `/services/${enc(name)}`),
   exportOptions: (id: string) => request<ExportOptions>("GET", `/projects/${enc(id)}/export`),
-  exportPageUrl: (id: string) => `/api/projects/${enc(id)}/export/page`,
-  exportFolderUrl: (id: string) => `/api/projects/${enc(id)}/export/folder`,
+  exportPageUrl: (id: string, start: ExportStart = "auto") => `/api/projects/${enc(id)}/export/page${start === "auto" ? "" : `?start=${start}`}`,
+  exportFolderUrl: (id: string, start: ExportStart = "auto") => `/api/projects/${enc(id)}/export/folder${start === "auto" ? "" : `?start=${start}`}`,
 
   saveDrawing: (id: string, drawing: Drawing) => request<DrawingSaved>("POST", `/projects/${enc(id)}/drawings`, drawing),
 

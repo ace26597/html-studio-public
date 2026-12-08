@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import datetime
+import functools
+import hashlib
 import html as entities
 import json
 import mimetypes
@@ -44,6 +46,29 @@ ANCHOR = re.compile(r"<(?:a|iframe)\b[^>]*>", re.I)
 CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)""", re.I)
 CSS_IMPORT = re.compile(r"""@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?\s*;""", re.I)
 LOCAL_IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.{1,2}/[^"']+)["']""")
+
+# The light and dark switch (CONTRACT.md, "The light and dark switch").
+THEME_JS = Path(__file__).parent / "static" / "export-theme.js"
+STARTS = ("auto", "light", "dark")
+NO_THEME = {"switch": False, "pages": 0, "reason": None}
+SCHEME = re.compile(r"\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)", re.I)
+TAG = re.compile(r"<[a-zA-Z][^<>]*>")      # never past the next "<": a page of "<a<a<a…" costs nothing
+MEDIA_NAMES = re.compile(r"""\bmedia\s*=\s*(?:"[^"]*prefers-color-scheme[^"]*"|'[^']*prefers-color-scheme[^']*')""", re.I)
+# Names a page with a switch of its own tends to carry: such a page gets no second one.
+OWN_SWITCH = re.compile(r"data-theme|data-color-scheme|data-bs-theme|theme-?toggle|toggle-?theme|theme-?switch|"
+                        r"dark-?mode-?toggle|toggle-?dark-?mode|color-scheme-toggle", re.I)
+# CSS read only as far as this needs: comments, strings and unquoted url(…) are stepped over, so an
+# `@media` written inside one of them is never taken for a rule.
+CSS_SKIP = re.compile(r"""/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\burl\(\s*[^"'\s)][^)]*\)?""", re.S | re.I)
+CSS_TOKEN = re.compile(CSS_SKIP.pattern + r"""|@(media|import)\b|([{;])""", re.S | re.I)
+IMPORT_REF = re.compile(r"""^(\s*(?:url\(\s*)?["']?)([^"')\s;]+)""", re.I)
+IMPORT_WHOLE = re.compile(r"""^\s*(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?\s*(.*)$""", re.I | re.S)
+COLOR_SCHEME = re.compile(r"((?<![\w-])color-scheme\s*:\s*)([^;{}!()]*)", re.I)      # never past a bracket
+# A script that depends on the setting: it asks, or it carries a stylesheet rule for it. The words alone do not count.
+SCRIPT_ASKS = re.compile(r"matchMedia\s*\([^)]{0,200}prefers-color-scheme|@media[^{}]{0,200}prefers-color-scheme", re.I)
+HEAD_LEAD = r"\s+|<!--.*?-->|<meta\b[^>]*>|<title\b[^>]*>.*?</title\s*>"       # what may come before a head's charset
+HEAD_START = re.compile(r"(<head\b[^>]*>)((?:" + HEAD_LEAD + r")*)", re.I | re.S)
+HEAD_PIECE = re.compile(HEAD_LEAD, re.I | re.S)
 
 # Answers fetch() and XMLHttpRequest for the files put inside the page; anything else goes to the network as before.
 SHIM = """<script>/* Studio export: the page's data files are inside this file. */
@@ -168,6 +193,137 @@ def _data_uri(path: Path, relative: PurePosixPath) -> str:
     return f"data:{_type(relative)};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
 
 
+# -- the light and dark switch ------------------------------------------------------------------------
+def _css_preludes(css: str):
+    """(kind, start, end) for each `@media` and `@import` of a stylesheet: where the text between the
+    keyword and its `{` or `;` sits. Rules inside other rules are found too."""
+    at = 0
+    while found := CSS_TOKEN.search(css, at):
+        at = found.end()
+        if not found.group(1):
+            continue
+        start = at
+        while True:
+            end = CSS_TOKEN.search(css, at)
+            if not end:
+                yield found.group(1).lower(), start, len(css)
+                return
+            at = end.end()
+            if end.group(2):
+                yield found.group(1).lower(), start, end.start()
+                break
+
+
+def _css_scheme(css: str) -> bool:
+    """Whether a stylesheet has a rule for the device's light or dark setting."""
+    return "prefers-color-scheme" in css.lower() and any(SCHEME.search(css[a:b]) for _, a, b in _css_preludes(css))
+
+
+def _both(value: str) -> bool:
+    return bool(re.search(r"\blight\b", value, re.I) and re.search(r"\bdark\b", value, re.I))
+
+
+def _css_declares_both(css: str) -> bool:
+    """Whether a stylesheet declares `color-scheme: light dark` somewhere (outside comments and strings):
+    what it styles then follows the device, form controls and `light-dark()` with it."""
+    if "color-scheme" not in css.lower():
+        return False
+    at = 0
+    for skipped in [*CSS_SKIP.finditer(css), None]:
+        piece = css[at:skipped.start()] if skipped else css[at:]
+        if any(_both(found.group(2)) for found in COLOR_SCHEME.finditer(piece)):
+            return True
+        at = skipped.end() if skipped else at
+    return False
+
+
+def _css_looks(css: str) -> bool:
+    """Whether a stylesheet gives the page two looks: such a rule, `color-scheme: light dark`, or the
+    `light-dark()` function."""
+    return "light-dark(" in css.lower() or _css_scheme(css) or _css_declares_both(css)
+
+
+def _force(query: str, mode: str) -> str:
+    """A media query as it reads with the device set to `mode`: the one condition is replaced by one
+    that is always true or never true, and the rest is kept."""
+    return SCHEME.sub(lambda m: "(min-width:0px)" if m.group(1).lower() == mode else "(max-width:0px)", query)
+
+
+def force_css(css: str, mode: str, rename=None) -> str:
+    """A stylesheet as it reads with the device set to `mode` ("light" or "dark"). `rename(address)`
+    answers the new address for a stylesheet an `@import` names, or None to keep it."""
+    out, at = [], 0
+    for kind, start, end in _css_preludes(css):
+        prelude = _force(css[start:end], mode)
+        if kind == "import" and rename:
+            prelude = IMPORT_REF.sub(lambda m: m.group(1) + (rename(m.group(2)) or m.group(2)), prelude, count=1)
+        out += [css[at:start], prelude]
+        at = end
+
+    def declared(match: re.Match) -> str:
+        # `color-scheme: light dark` follows the device (form controls, light-dark()): with the device set, it is that one.
+        value = match.group(2)
+        return match.group(1) + mode + value[len(value.rstrip()):] if _both(value) else match.group(0)
+
+    forced, done, at = "".join(out) + css[at:], [], 0
+    for skipped in CSS_SKIP.finditer(forced):       # never inside a comment, a string or a url(…)
+        done += [COLOR_SCHEME.sub(declared, forced[at:skipped.start()]), skipped.group(0)]
+        at = skipped.end()
+    return "".join(done) + COLOR_SCHEME.sub(declared, forced[at:])
+
+
+def theme_key(project: dict) -> str:
+    """Where a reader's choice is remembered: one key per project, the same in every export of it."""
+    return "studio-theme:" + hashlib.sha256(str(project.get("id") or "").encode("utf-8")).hexdigest()[:10]
+
+
+@functools.lru_cache(maxsize=1)
+def _theme_js() -> str:
+    return THEME_JS.read_text("utf-8")
+
+
+def theme_script(start: str, key: str) -> str:
+    """The switch, as a script for the top of a page's head. The same length for every `start`, so the
+    size the dialog gives is the size of the file whichever is chosen."""
+    code = _theme_js().replace("__START__", json.dumps(start).ljust(7)).replace("__KEY__", json.dumps(key))
+    return "<script>" + re.sub(r"</(script)", r"<\\/\1", code, flags=re.I) + "</script>"
+
+
+def _in_head(html: str, addition: str) -> str:
+    """`addition` put first in the page's head (or where a head would start), but after a
+    `<meta charset>` that leads it: a browser looks for that in the first 1,024 bytes of a file."""
+    head = HEAD_START.search(html)
+    if head:
+        at = head.end(1)
+        for piece in HEAD_PIECE.finditer(head.group(2)):        # the head's leading pieces, one at a time: a
+            if piece.group(0)[:5].lower() == "<meta" and re.search(r"\bcharset\b", piece.group(0), re.I):
+                at = head.start(2) + piece.end()                # charset in a comment or in the title's text is not a tag
+                break
+    else:
+        start = re.search(r"<html\b[^>]*>", html, re.I)
+        at = start.end() if start else (re.match(r"\s*<!doctype[^>]*>", html, re.I) or re.match("", html)).end()
+    return html[:at] + "\n" + addition + html[at:]
+
+
+def _theme(two_looks: bool, own_switch: bool) -> dict:
+    if own_switch:
+        return {"switch": False, "pages": 0, "reason": "own_switch"}
+    return {"switch": True, "pages": 1, "reason": None} if two_looks else {"switch": False, "pages": 0, "reason": "one_look"}
+
+
+def _copy_ref(ref: str, mode: str) -> str:
+    """The address of a stylesheet's prepared copy for `mode`: `app.css` → `app.studio-dark.css`."""
+    cut = re.search(r"[?#]", ref)
+    path, rest = (ref[:cut.start()], ref[cut.start():]) if cut else (ref, "")
+    return f"{path[:-4] if path.lower().endswith('.css') else path}.studio-{mode}.css{rest}"
+
+
+def _add_attrs(tag: str, extra: dict[str, str]) -> str:
+    end = re.search(r"\s*/?\s*>$", tag)
+    closing = " />" if "/" in end.group(0) else ">"
+    return tag[:end.start()] + "".join(f' {name}="{entities.escape(value, quote=True)}"' for name, value in extra.items()) + closing
+
+
 class _Page:
     """One page being turned into one file: what it found on the way is kept for the answer.
 
@@ -175,11 +331,15 @@ class _Page:
     data: address is only its prefix and `extra` counts the base64 it stands for, so the size comes out
     to the byte and a 300 MB clip costs nothing to describe or to refuse."""
 
-    def __init__(self, workspace: Path, page: str, measure: bool = False):
+    def __init__(self, workspace: Path, page: str, measure: bool = False, start: str = "auto", key: str = "studio-theme",
+                 allowed: set[PurePosixPath] | None = None):
         self.measure, self.extra = measure, 0
+        self.start, self.key = start, key
+        self.two_looks = self.own_switch = False
+        self.theme = dict(NO_THEME)
         self.root = workspace.resolve()
         self.page = PurePosixPath(page)
-        self.allowed = set(kept(workspace))
+        self.allowed = set(kept(workspace)) if allowed is None else allowed     # given by a caller that reads many pages
         self.inlined: set[PurePosixPath] = set()
         self.external: set[str] = set()
         self.notes: list[str] = []
@@ -245,7 +405,20 @@ class _Page:
             if host:
                 self.external.add(host)
 
+    def see(self, text: str, kind: str) -> None:
+        """Notes whether a piece of the page gives it two looks, or carries a switch of its own.
+        `kind`: "css", "script", or "tags" (markup: only its tags are read, never its words)."""
+        if kind == "tags":
+            tags = TAG.findall(text)
+            self.own_switch = self.own_switch or any(OWN_SWITCH.search(tag) for tag in tags)
+            self.two_looks = self.two_looks or any(MEDIA_NAMES.search(tag) for tag in tags)
+            return
+        self.own_switch = self.own_switch or bool(OWN_SWITCH.search(text))
+        self.two_looks = self.two_looks or (_css_looks(text) if kind == "css" else bool(SCRIPT_ASKS.search(text)))
+
     def css(self, text: str, base: PurePosixPath, depth: int = 0) -> str:
+        self.see(text, "css")
+
         def imported(match: re.Match) -> str:
             ref = match.group(1)
             if not _is_local(ref):
@@ -347,6 +520,7 @@ class _Page:
             src = attrs.get("src", "")
             kind = attrs.get("type", "").lower()
             if not src:
+                self.see(body, "script")
                 if kind in ("module", "importmap"):
                     self.outside(body)
                 if kind == "module" and LOCAL_IMPORT.search(body):
@@ -361,6 +535,7 @@ class _Page:
             if target is None:
                 return whole
             code = self.text(target)
+            self.see(code, "script")
             self.outside(code)
             if kind == "module" and LOCAL_IMPORT.search(code):
                 self.blocked = (f"{target} is a module that imports other files of the project, which one file "
@@ -405,6 +580,7 @@ class _Page:
         out, anchors = [], []
         for part, text in _parts(html):
             if part == "tags":
+                self.see(text, "tags")
                 for pattern, change in ((LINK, link), (MEDIA, media), (STYLED, styled), (USE, use)):
                     text = pattern.sub(change, text)
                 anchors += ANCHOR.findall(text)
@@ -413,6 +589,7 @@ class _Page:
                 text = script(text, match.group(1), match.group(2)) if match else text
             elif part == "style":
                 opening, inside, closing = TEXT.fullmatch(text).group(1, 3, 4)
+                self.see(opening, "tags")
                 text = opening + self.css(inside, base) + closing
             out.append(text)
         html = "".join(out)
@@ -454,9 +631,12 @@ class _Page:
             folder = "" if str(base) == "." else base.as_posix() + "/"
             shim = SHIM.replace("__FILES__", json.dumps(files, separators=(",", ":")).replace("<", "\\u003c")) \
                        .replace("__DIR__", json.dumps(folder))
-            head = re.search(r"<head\b[^>]*>", html, re.I) or re.search(r"<html\b[^>]*>", html, re.I)
-            at = head.end() if head else (re.match(r"\s*<!doctype[^>]*>", html, re.I) or re.match("", html)).end()
-            html = html[:at] + "\n" + shim + html[at:]
+            html = _in_head(html, shim)
+        # Every style of the page is inside it now, where its own script can read the rules: the switch
+        # needs nothing prepared (CONTRACT.md, "The light and dark switch").
+        self.theme = _theme(self.two_looks, self.own_switch)
+        if self.theme["switch"]:
+            html = _in_head(html, theme_script(self.start, self.key))
         stamp = datetime.date.today().isoformat()
         banner = (f"<!-- Exported from Studio on {stamp} as one file: its styles, scripts, pictures and data are inside."
                   + (f" It still loads from: {', '.join(sorted(self.external))}." if self.external else "") + " -->\n")
@@ -478,21 +658,23 @@ def _parts(html: str) -> list[tuple[str, str]]:
     return found
 
 
-def one_file(workspace: Path, page: str = "index.html", build: bool = True) -> dict:
-    """→ {available, reason, html, bytes, inlined, embedded, external, notes} for one page. It is
-    measured first from file sizes, and refused past the limit before a byte is put inside; `build`
-    False stops there (the dialog only shows what the file would be)."""
+def one_file(workspace: Path, page: str = "index.html", build: bool = True, start: str = "auto",
+             key: str = "studio-theme") -> dict:
+    """→ {available, reason, html, bytes, inlined, embedded, external, notes, theme} for one page. It
+    is measured first from file sizes, and refused past the limit before a byte is put inside; `build`
+    False stops there (the dialog only shows what the file would be). `start` and `key`: where the
+    light and dark switch starts and where it remembers a choice."""
     empty = {"available": False, "reason": None, "html": None, "bytes": 0, "inlined": 0,
-             "embedded": {"files": 0, "bytes": 0}, "external": [], "notes": []}
+             "embedded": {"files": 0, "bytes": 0}, "external": [], "notes": [], "theme": dict(NO_THEME)}
     if (workspace / "studio.json").is_file():
         return {**empty, "reason": "This project has its own back end, and its pages need that server. "
                                    "Use the folder: it says how to run the app."}
     if PurePosixPath(page) not in set(kept(workspace)) or PurePosixPath(page).suffix.lower() not in (".html", ".htm"):
         return {**empty, "reason": f"There is no page at {page} in this project."}
-    measured = _Page(workspace, page, measure=True)
+    measured = _Page(workspace, page, measure=True, start=start, key=key)
     size = len(measured.build().encode("utf-8")) + measured.extra
     answer = {**empty, "inlined": len(measured.inlined), "embedded": measured.embedded,
-              "external": sorted(measured.external), "notes": measured.notes, "bytes": size}
+              "external": sorted(measured.external), "notes": measured.notes, "bytes": size, "theme": measured.theme}
     if measured.blocked:
         return {**answer, "reason": measured.blocked}
     if size > MAX_BYTES:
@@ -500,7 +682,7 @@ def one_file(workspace: Path, page: str = "index.html", build: bool = True) -> d
                                     f"{MAX_BYTES // 1_000_000} MB). Use the folder."}
     if not build:
         return {**answer, "available": True}
-    html = _Page(workspace, page).build()
+    html = _Page(workspace, page, start=start, key=key).build()
     return {**answer, "available": True, "html": html, "bytes": len(html.encode("utf-8"))}
 
 
@@ -528,12 +710,196 @@ def _run_command(workspace: Path) -> str | None:
     return run.strip() if isinstance(run, str) and run.strip() else None
 
 
-def folder_info(workspace: Path, project: dict) -> dict:
-    """→ {available, reason, files, bytes, run, tools, needs}."""
+THEME_READ = 5_000_000      # a page or stylesheet larger than this is not read for the switch
+
+
+def folder_theme(workspace: Path, start: str = "auto", key: str = "studio-theme") -> dict:
+    """What the light and dark switch changes in the folder of a project without a back end
+    (CONTRACT.md, "The light and dark switch") → {pages: {path: new text}, copies: {path: text},
+    own: how many pages have a switch of their own}. A page opened from a file cannot read the rules
+    of a stylesheet next to it, so each stylesheet with a rule for the setting gets two prepared
+    copies, and the page's switch loads them after the stylesheet with one of the three on.
+
+    A page or stylesheet that is not UTF-8, or is very large, is never read as text: it goes into the
+    folder byte for byte, without the switch."""
+    root, allowed = workspace.resolve(), set(kept(workspace))
+    names = {path.as_posix().lower() for path in allowed}
+    finder = _Page(workspace, "index.html", allowed=allowed)
+    texts: dict[PurePosixPath, str] = {}
+
+    def text_of(path: PurePosixPath) -> str | None:
+        file = root / path
+        if file.stat().st_size > THEME_READ:
+            return None
+        try:
+            return file.read_bytes().decode("utf-8")        # bytes, so line ends come back as they were
+        except UnicodeDecodeError:
+            return None
+
+    def read(path: PurePosixPath) -> str:
+        """A stylesheet's or script's text, kept while the folder is looked at ("" when it cannot be read)."""
+        if path not in texts:
+            texts[path] = text_of(path) or ""
+        return texts[path]
+
+    def imports(sheet: PurePosixPath) -> list[PurePosixPath]:
+        css, found = read(sheet), []
+        for kind, a, b in _css_preludes(css):
+            ref = IMPORT_REF.match(css[a:b]) if kind == "import" else None
+            target = finder.find(ref.group(2), sheet.parent, quiet=True) if ref and _is_local(ref.group(2)) else None
+            if target is not None:
+                found.append(target)
+        return found
+
+    def reach(sheet: PurePosixPath) -> list[PurePosixPath]:
+        """The stylesheet and every stylesheet of the project it imports, however far down."""
+        found, queue = [], [sheet]
+        while queue:
+            one = queue.pop()
+            if one not in found:
+                found.append(one)
+                queue += imports(one)
+        return found
+
+    ready: dict[PurePosixPath, bool] = {}
+
+    def prepared(sheet: PurePosixPath) -> bool:
+        """Whether this stylesheet gets copies: it is a `.css` file with a rule for the setting or a
+        `color-scheme` naming both looks, in it or in one it imports, and the copies' names are free
+        (in any letter case: the folder may be unpacked on a disk that does not tell them apart)."""
+        if sheet not in ready:
+            ready[sheet] = sheet.suffix.lower() == ".css" and any(
+                _css_scheme(read(one)) or _css_declares_both(read(one)) for one in reach(sheet)) and not any(
+                _copy_ref(sheet.as_posix(), mode).lower() in names for mode in ("light", "dark"))
+        return ready[sheet]
+
+    pages: dict[PurePosixPath, str] = {}
+    wanted: set[PurePosixPath] = set()
+    own = 0
+    for path in sorted(allowed):
+        if path.suffix.lower() not in (".html", ".htm"):
+            continue
+        html = text_of(path)
+        if html is None:
+            continue
+        page = _Page(workspace, path.as_posix(), allowed=allowed)
+        base = page.where(html)
+        parts = _parts(html)
+
+        def sheet_of(tag: str) -> PurePosixPath | None:
+            """The project's stylesheet a <link> loads; None for anything else, an alternate stylesheet
+            (a browser does not apply it) and a tag cut short by a `>` inside one of its values."""
+            attrs = _attrs(tag)
+            rel = attrs.get("rel", "").lower().split()
+            if "stylesheet" not in rel or "alternate" in rel or not _is_local(attrs.get("href", "")):
+                return None
+            if tag.count('"') % 2 or tag.count("'") % 2:
+                return None
+            return page.find(attrs["href"], base, quiet=True)
+
+        def style_imports(inside: str) -> list[tuple[int, int, str, str, PurePosixPath | None]]:
+            """The leading `@import`s of a <style> that can be written as <link>s instead, in order:
+            (start, end, address, condition, the project's stylesheet or None). It stops at the first
+            one that cannot (layer() or supports()), so the order the stylesheets apply in is kept."""
+            found, at = [], 0
+            for kind, a, b in _css_preludes(inside):
+                begin = a - len("@import")
+                # Only what leads the <style>: after a rule a browser ignores an @import, and after an
+                # `@layer a, b;` or `@charset` a link placed before the <style> would not mean the same.
+                if kind != "import" or CSS_SKIP.sub("", inside[at:begin]).strip() or inside[b:b + 1] != ";":
+                    break
+                whole = IMPORT_WHOLE.match(inside[a:b])
+                if not whole or re.search(r"\b(?:layer|supports)\b", whole.group(2), re.I) or re.search(r"[<>\"']", whole.group(2)):
+                    break
+                ref = whole.group(1)
+                target = page.find(ref, base, quiet=True) if _is_local(ref) else None
+                found.append((begin, b + 1, ref, whole.group(2).strip(), target))
+                at = b + 1
+            return found
+
+        for part, text in parts:
+            if part == "tags":
+                page.see(text, "tags")
+                for tag in LINK.findall(text):
+                    for sheet in reach(target) if (target := sheet_of(tag)) is not None else ():
+                        page.see(read(sheet), "css")
+            elif part == "style":
+                opening, inside = TEXT.fullmatch(text).group(1, 3)
+                page.see(opening, "tags")
+                page.see(inside, "css")
+                for *_, target in style_imports(inside):
+                    for sheet in reach(target) if target is not None else ():
+                        page.see(read(sheet), "css")
+            elif part == "script":
+                found = SCRIPT.fullmatch(text)
+                src = _attrs("<script " + found.group(1) + ">").get("src", "") if found else ""
+                target = page.find(src, base, quiet=True) if src and _is_local(src) else None
+                page.see(read(target) if target is not None else found.group(2) if found and not src else "", "script")
+        if page.own_switch:
+            own += 1
+        if page.own_switch or not page.two_looks:
+            continue
+
+        def marked(tag: str, target: PurePosixPath) -> str:
+            # The link is kept and marked. The script after it has the switch write the two copies into
+            # the page as it is read, so they hold scripts back as the stylesheet does (a link whose
+            # media is changed later would not: see copies() in export-theme.js).
+            wanted.update(one for one in reach(target) if prepared(one))
+            attrs = _attrs(tag)
+            media, extra = attrs.get("media"), {"data-studio-scheme": "auto"}
+            data = {f"data-{mode}": _copy_ref(attrs["href"], mode) for mode in ("light", "dark")}
+            if media is not None:
+                extra["data-studio-media"] = media
+                data.update({f"data-media-{mode}": _force(media, mode) for mode in ("light", "dark")})
+            return (_add_attrs(tag, extra) + _add_attrs("<script>", data)
+                    + "window.__studioTheme&&window.__studioTheme.copies(document.currentScript)</script>")
+
+        def link(match: re.Match) -> str:
+            tag = match.group(0)
+            target = sheet_of(tag)
+            return marked(tag, target) if target is not None and prepared(target) else tag
+
+        def style(text: str) -> str:
+            # A <style> that @imports a stylesheet with copies: from a file, the rules of an imported
+            # stylesheet cannot be read either. Its leading imports become <link>s right before it, which
+            # apply in the same order, and the ones with copies are marked like any other link.
+            opening, inside, closing = TEXT.fullmatch(text).group(1, 3, 4)
+            found = style_imports(inside)
+            if "media" in _attrs(opening) or not any(target is not None and prepared(target) for *_, target in found):
+                return text
+            while found and not (found[-1][4] is not None and prepared(found[-1][4])):
+                found.pop()                 # nothing after the last one with copies needs to move
+            links, rest, at = [], [], 0
+            for begin, end, ref, media, target in found:
+                tag = f'<link rel="stylesheet" href="{entities.escape(ref, quote=True)}"' \
+                      + (f' media="{entities.escape(media, quote=True)}"' if media else "") + ">"
+                links.append(marked(tag, target) if target is not None and prepared(target) else tag)
+                rest.append(inside[at:begin])
+                at = end
+            return "".join(links) + opening + "".join(rest) + inside[at:] + closing
+
+        changed = "".join(LINK.sub(link, text) if part == "tags" else style(text) if part == "style" else text
+                          for part, text in parts)
+        pages[path] = _in_head(changed, theme_script(start, key))
+
+    copies: dict[PurePosixPath, str] = {}
+    for sheet in sorted(wanted):
+        def rename(ref: str, sheet: PurePosixPath = sheet, mode: str = "") -> str | None:
+            target = finder.find(ref, sheet.parent, quiet=True) if _is_local(ref) else None
+            return _copy_ref(ref, mode) if target is not None and prepared(target) else None
+        for mode in ("light", "dark"):
+            copies[PurePosixPath(_copy_ref(sheet.as_posix(), mode))] = force_css(
+                read(sheet), mode, lambda ref, mode=mode, rename=rename: rename(ref, mode=mode))
+    return {"pages": pages, "copies": copies, "own": own}
+
+
+def folder_info(workspace: Path, project: dict, start: str = "auto") -> dict:
+    """→ {available, reason, files, bytes, run, tools, needs, theme}, and for the archive: `plan`
+    (what the light and dark switch changes) and `start`."""
     if project.get("attach"):
         return {"available": False, "reason": "This project was brought in from a folder on this computer, which is "
                                               "its own repository. Everything (.zip) still gives you its files.",
-                "files": 0, "bytes": 0, "run": None, "tools": [], "needs": []}
+                "files": 0, "bytes": 0, "run": None, "tools": [], "needs": [], "theme": dict(NO_THEME)}
     files = kept(workspace)
     root = workspace.resolve()
     is_app = (workspace / "studio.json").is_file()
@@ -551,10 +917,18 @@ def folder_info(workspace: Path, project: dict) -> dict:
             if path.suffix.lower() in CODE and (root / path).stat().st_size < 2_000_000:
                 text += (root / path).read_text("utf-8", "replace")
         needs = [sentence for name, sentence in NEEDS.items() if name in text]
-    return {"available": True, "reason": None, "files": len(files) + 1 + bool(run),
+    # An app's pages are the app's to serve: only a project of pages gets the switch.
+    plan = {"pages": {}, "copies": {}, "own": 0} if is_app else folder_theme(workspace, start, theme_key(project))
+    count = len(plan["pages"])
+    theme = {"switch": count > 0, "pages": count,
+             "reason": None if count else "app" if is_app else "own_switch" if plan["own"] else "one_look"}
+    added = {**plan["pages"], **plan["copies"]}
+    size = sum((root / path).stat().st_size for path in files if path not in added) \
+        + sum(len(text.encode("utf-8")) for text in added.values())
+    return {"available": True, "reason": None, "files": len(files) + 1 + bool(run) + len(plan["copies"]),
             "sources": PurePosixPath("sources/index.json") in files,
-            "bytes": sum((root / path).stat().st_size for path in files), "run": run, "tools": tools, "needs": needs,
-            "app": is_app}
+            "bytes": size, "run": run, "tools": tools, "needs": needs,
+            "app": is_app, "theme": theme, "plan": plan, "start": start}
 
 
 def readme(project: dict, info: dict, page_list: list[str]) -> str:
@@ -589,6 +963,17 @@ def readme(project: dict, info: dict, page_list: list[str]) -> str:
                   "Cloudflare Pages, an S3 bucket, any web server's public folder). There is nothing to build."]
         if len(page_list) > 1:
             lines += ["", f"Pages: {', '.join(f'`{name}`' for name in page_list[:12])}."]
+        if info.get("theme", {}).get("switch"):
+            starts = {"light": "It starts in the light look on every device",
+                      "dark": "It starts in the dark look on every device"}.get(info.get("start"), "It starts in the device's own setting")
+            lines += ["", "## Light and dark", "",
+                      "A page with a light and a dark look has a round button at its top right that switches between "
+                      f"them. {starts}; a choice is remembered on that device."]
+            if info.get("plan", {}).get("copies"):
+                lines += ["", "The files named `*.studio-light.css` and `*.studio-dark.css` are copies of a stylesheet "
+                              "made for that button: a browser does not let a page opened from a file read the rules of "
+                              "a stylesheet next to it. If you edit a stylesheet, make the same change in its two "
+                              "copies, or export again from the studio."]
     lines += ["", "## Left out on purpose", "", "Working notes, attachments and version history."
               + (" Also the saved text of the sources the page cites: that text is other people's writing, and "
                  "`sources/index.json` lists each source with its address." if info.get("sources") else "")]
@@ -605,16 +990,27 @@ exec sh -c __RUN__
 """
 
 
-def folder_zip(workspace: Path, project: dict, target: Path) -> None:
+def folder_zip(workspace: Path, project: dict, target: Path, start: str = "auto") -> None:
     """Writes the archive to `target`, a file, one project file at a time: a project with a rendered
-    video of hundreds of MB never sits in memory whole."""
-    info = folder_info(workspace, project)
+    video of hundreds of MB never sits in memory whole. `start`: where the light and dark switch starts."""
+    info = folder_info(workspace, project, start)
     if not info["available"]:
         raise ExportUnavailable(info["reason"])
     root = workspace.resolve()
+    plan = info["plan"]
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in kept(workspace):
-            archive.write(root / path, path.as_posix())
+            if path in plan["pages"]:       # the page with the switch in it; its date and rights are the file's
+                entry = zipfile.ZipInfo.from_file(root / path, path.as_posix())
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(entry, plan["pages"][path])
+            else:
+                archive.write(root / path, path.as_posix())
+        for path, text in plan["copies"].items():
+            entry = zipfile.ZipInfo(path.as_posix(), date_time=datetime.datetime.now().timetuple()[:6])
+            entry.external_attr = 0o644 << 16
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(entry, text)
         note = zipfile.ZipInfo(README, date_time=datetime.datetime.now().timetuple()[:6])
         note.external_attr = 0o644 << 16
         note.compress_type = zipfile.ZIP_DEFLATED
@@ -629,8 +1025,9 @@ def folder_zip(workspace: Path, project: dict, target: Path) -> None:
 def describe(workspace: Path, project: dict, page: str = "index.html") -> dict:
     """What `GET …/export` answers."""
     listing = pages(workspace)
-    html = one_file(workspace, page, build=False)       # sizes only: opening the dialog builds nothing
+    html = one_file(workspace, page, build=False, key=theme_key(project))    # sizes only: opening the dialog builds nothing
     html.pop("html", None)
     folder = folder_info(workspace, project)
     return {"name": project.get("name"), "app": (workspace / "studio.json").is_file(), "pages": listing, "page": page,
-            "html": html, "folder": {key: value for key, value in folder.items() if key not in ("app", "sources")}}
+            "html": html,
+            "folder": {key: value for key, value in folder.items() if key not in ("app", "sources", "plan", "start")}}

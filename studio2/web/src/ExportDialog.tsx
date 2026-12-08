@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import { exportWays, type ExportOptions, type ExportWay } from "./exportInfo";
+import { EXPORT_STARTS, exportWays, hasSwitch, type ExportOptions, type ExportStart, type ExportWay } from "./exportInfo";
 import { errorMessage } from "./api";
 import { Icon, Spinner } from "./icons";
 import { Modal } from "./Modal";
@@ -34,9 +34,48 @@ export function ExportWays({ ways, href }: { ways: ExportWay[]; href: (key: Expo
   );
 }
 
+/** Where the exported file starts: the device's setting, light or dark (CONTRACT.md, "The light and dark switch"). */
+export function ExportStartChoice({ start, onChange }: { start: ExportStart; onChange: (start: ExportStart) => void }) {
+  const move = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const step = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 0;
+    if (!step) return;
+    event.preventDefault();
+    const at = EXPORT_STARTS.findIndex((option) => option.value === start);
+    const next = EXPORT_STARTS[(at + step + EXPORT_STARTS.length) % EXPORT_STARTS.length].value;
+    onChange(next);
+    (event.currentTarget.parentElement?.querySelector(`[data-start="${next}"]`) as HTMLElement | null)?.focus();
+  };
+  return (
+    <div className="export-start">
+      <span id="export-start-label" className="export-start-label">
+        Opens in
+      </span>
+      <div className="seg" role="radiogroup" aria-labelledby="export-start-label">
+        {EXPORT_STARTS.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={start === option.value}
+            tabIndex={start === option.value ? 0 : -1}
+            className={`seg-item${start === option.value ? " is-on" : ""}`}
+            data-start={option.value}
+            onClick={() => onChange(option.value)}
+            onKeyDown={move}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+      <p className="export-start-hint">{EXPORT_STARTS.find((option) => option.value === start)?.hint}</p>
+    </div>
+  );
+}
+
 export function ExportDialog({ projectId, onClose }: { projectId: string; onClose: () => void }) {
   const [options, setOptions] = useState<ExportOptions | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [start, setStart] = useState<ExportStart>("auto");
 
   useEffect(() => {
     let live = true;
@@ -50,7 +89,7 @@ export function ExportDialog({ projectId, onClose }: { projectId: string; onClos
   }, [projectId]);
 
   const href = (key: ExportWay["key"]) =>
-    key === "html" ? api.exportPageUrl(projectId) : key === "folder" ? api.exportFolderUrl(projectId) : api.downloadUrl(projectId);
+    key === "html" ? api.exportPageUrl(projectId, start) : key === "folder" ? api.exportFolderUrl(projectId, start) : api.downloadUrl(projectId);
 
   return (
     <Modal title="Export" onClose={onClose} wide>
@@ -63,6 +102,7 @@ export function ExportDialog({ projectId, onClose }: { projectId: string; onClos
           <Spinner /> Looking at what the page needs…
         </p>
       )}
+      {options && hasSwitch(options) && <ExportStartChoice start={start} onChange={setStart} />}
       {options && <ExportWays ways={exportWays(options)} href={href} />}
     </Modal>
   );

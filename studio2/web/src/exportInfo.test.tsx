@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ExportWays } from "./ExportDialog";
-import { exportWays, type ExportOptions } from "./exportInfo";
+import { api } from "./api";
+import { ExportStartChoice, ExportWays } from "./ExportDialog";
+import { exportWays, hasSwitch, type ExportOptions } from "./exportInfo";
 
 const page: ExportOptions = {
   name: "Sales", app: false, pages: ["index.html", "about.html"], page: "index.html",
@@ -51,5 +52,40 @@ describe("export", () => {
     expect(html).toContain('href="/get/everything"');
     expect(html).toContain("Not available: This project has its own back end.");
     expect(html.match(/download=""/g)?.length).toBe(2);
+  });
+
+  it("says whether an export gets the light and dark switch, and why not", () => {
+    const on = { switch: true, pages: 1, reason: null } as const;
+    const themed: ExportOptions = { ...page, html: { ...page.html, theme: on }, folder: { ...page.folder, theme: { ...on, pages: 3 } } };
+    const [html, folder] = exportWays(themed);
+    expect(html.notes.at(-1)).toBe("Has a light and dark switch on the page.");
+    expect(folder.notes.at(-1)).toBe("3 pages have a light and dark switch.");
+    expect(exportWays({ ...themed, folder: { ...page.folder, theme: on } })[1].notes.at(-1)).toBe("1 page has a light and dark switch.");
+    expect(hasSwitch(themed)).toBe(true);
+    const none = { switch: false, pages: 0 } as const;
+    const plain: ExportOptions = { ...page, html: { ...page.html, theme: { ...none, reason: "one_look" } },
+                                   folder: { ...page.folder, theme: { ...none, reason: "own_switch" } } };
+    expect(exportWays(plain)[0].notes.at(-1)).toBe("No light and dark switch: the page has one look only.");
+    expect(exportWays(plain)[1].notes.at(-1)).toBe("No switch added: a page has a light and dark switch of its own.");
+    expect(hasSwitch(plain)).toBe(false);
+    // An app's folder is never changed, and an older server says nothing about it: no line either way.
+    expect(exportWays({ ...app, folder: { ...app.folder, theme: { ...none, reason: "app" } } })[1].notes.join(" ")).not.toContain("switch");
+    expect(exportWays(page).flatMap((way) => way.notes).join(" ")).not.toContain("switch");
+    expect(hasSwitch(page)).toBe(false);
+    // A way that is not available does not make the choice appear.
+    expect(hasSwitch({ ...app, html: { ...app.html, theme: on } })).toBe(false);
+  });
+
+  it("asks where the file starts and sends it with both downloads", () => {
+    const html = renderToStaticMarkup(<ExportStartChoice start="light" onChange={() => {}} />);
+    expect(html).toContain('role="radiogroup"');
+    expect(html.match(/role="radio"/g)?.length).toBe(3);
+    expect(html).toMatch(/aria-checked="true"[^>]*data-start="light"/);
+    expect(html).toContain("The device&#x27;s setting");
+    expect(html).toContain("Light on every device, until the reader presses the switch on the page.");
+    expect(api.exportPageUrl("p_1")).toBe("/api/projects/p_1/export/page");
+    expect(api.exportPageUrl("p_1", "dark")).toBe("/api/projects/p_1/export/page?start=dark");
+    expect(api.exportFolderUrl("p_1", "light")).toBe("/api/projects/p_1/export/folder?start=light");
+    expect(api.exportFolderUrl("p_1", "auto")).toBe("/api/projects/p_1/export/folder");
   });
 });

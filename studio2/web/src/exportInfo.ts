@@ -2,6 +2,24 @@
 
 import { formatBytes } from "./format";
 
+/** The light and dark switch an export adds (CONTRACT.md, "The light and dark switch"). */
+export interface ExportTheme {
+  switch: boolean;
+  /** How many pages get one. */
+  pages: number;
+  /** Why none does. */
+  reason: "one_look" | "own_switch" | "app" | null;
+}
+
+/** Where an exported file starts: the device's setting, or one look on every device. */
+export type ExportStart = "auto" | "light" | "dark";
+
+export const EXPORT_STARTS: { value: ExportStart; label: string; hint: string }[] = [
+  { value: "auto", label: "The device's setting", hint: "Light on a light device, dark on a dark one. The switch on the page changes it." },
+  { value: "light", label: "Light", hint: "Light on every device, until the reader presses the switch on the page." },
+  { value: "dark", label: "Dark", hint: "Dark on every device, until the reader presses the switch on the page." },
+];
+
 export interface ExportOptions {
   name: string;
   app: boolean;
@@ -15,6 +33,7 @@ export interface ExportOptions {
     embedded: { files: number; bytes: number };
     external: string[];
     notes: string[];
+    theme?: ExportTheme;
   };
   folder: {
     available: boolean;
@@ -24,7 +43,25 @@ export interface ExportOptions {
     run: string | null;
     tools: string[];
     needs: string[];
+    theme?: ExportTheme;
   };
+}
+
+/** Whether any way out adds the switch: only then is "Opens in" worth asking. */
+export function hasSwitch(options: ExportOptions): boolean {
+  return Boolean((options.html.available && options.html.theme?.switch) || (options.folder.available && options.folder.theme?.switch));
+}
+
+/** One line on the switch, or on why there is none; nothing for an app or an older server. */
+function themeNote(theme: ExportTheme | undefined, folder: boolean): string[] {
+  if (!theme || theme.reason === "app") return [];
+  if (theme.switch) {
+    if (!folder) return ["Has a light and dark switch on the page."];
+    return [`${plural(theme.pages, "page has", "pages have")} a light and dark switch.`];
+  }
+  if (theme.reason === "own_switch") return [folder ? "No switch added: a page has a light and dark switch of its own." : "No switch added: the page has a light and dark switch of its own."];
+  if (theme.reason === "one_look") return [folder ? "No light and dark switch: the pages have one look only." : "No light and dark switch: the page has one look only."];
+  return [];
 }
 
 export interface ExportWay {
@@ -56,6 +93,7 @@ export function exportWays(options: ExportOptions): ExportWay[] {
         ? ["Needs no internet: nothing is loaded from elsewhere."]
         : []),
     ...html.notes,
+    ...themeNote(html.theme, false),
   ];
   const inside = [
     html.inlined > 0 ? plural(html.inlined, "style, script or picture", "styles, scripts and pictures") : null,
@@ -67,7 +105,10 @@ export function exportWays(options: ExportOptions): ExportWay[] {
         ...folder.needs.map((need) => `It used ${need}.`),
         "What the app saved while it ran here is not included: it starts empty.",
       ]
-    : ["Any static host takes it as it is. A page that loads data files needs a web server; the note inside gives the one-line command."];
+    : [
+        "Any static host takes it as it is. A page that loads data files needs a web server; the note inside gives the one-line command.",
+        ...themeNote(folder.theme, true),
+      ];
   return [
     {
       key: "html",

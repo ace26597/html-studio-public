@@ -304,3 +304,259 @@ async def test_the_routes(client, site, project):
 def test_the_agent_is_told_where_export_is(studio, project):
     context = " ".join((studio.settings.library_dir / "system-prompt.md").read_text().split())   # said once
     assert "Export in the page's menu" in context and "one HTML file" in context
+
+
+# -- the light and dark switch (CONTRACT.md, "The light and dark switch") ------------------------------
+LOOKS = {
+    "themed.html": '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="css/look.css">'
+                   '<link rel="stylesheet" href="css/print.css" media="print">'
+                   "<style>.a{color:#111}@media (prefers-color-scheme: dark){.a{color:#eee}}</style></head>"
+                   '<body><p class="a">Hello</p><a href="deep/inner.html">in</a></body></html>',
+    "deep/inner.html": '<!doctype html><html><head><link rel="stylesheet" media="screen and (prefers-color-scheme: dark)" '
+                       'href="../css/look.css?v=2"></head><body>Inner</body></html>',
+    "css/look.css": '@import "vars.css";\nbody{background:var(--bg) url("../img/dot.png")}\n',
+    "css/vars.css": ":root{--bg:#fff}\n/* @media (prefers-color-scheme: dark){ a comment } */\n"
+                    '.q::after{content:"@media (prefers-color-scheme: dark){"}\n'
+                    "@media (prefers-color-scheme: dark) and (min-width: 600px){:root{--bg:#000}}\n"
+                    "@supports (display:grid){@media (prefers-color-scheme:light){.x{color:red}}}\n",
+    "css/print.css": "body{color:#000}\n",
+    "one-look.html": "<!doctype html><html><head><style>body{color:#222}</style></head><body><p>This page explains "
+                     "<code>@media (prefers-color-scheme: dark)</code> and data-theme in words only.</p></body></html>",
+    "own.html": '<!doctype html><html><head><style>@media (prefers-color-scheme: dark){body{color:#eee}}'
+                '[data-theme="dark"] body{color:#eee}</style></head><body><button id="theme-toggle">Dark</button></body></html>',
+    "picture.html": '<!doctype html><html><head></head><body><picture><source srcset="img/dot.png" '
+                    'media="(prefers-color-scheme: dark)"><img src="img/dot.png" alt=""></picture></body></html>',
+    "function.html": "<!doctype html><html><head><style>:root{color-scheme:light dark}p{color:light-dark(#111,#eee)}</style>"
+                     "</head><body><p>x</p></body></html>",
+    "asks.html": '<!doctype html><html><head></head><body><script>document.title = matchMedia("(prefers-color-scheme: dark)")'
+                 ".matches ? 'd' : 'l';</script></body></html>",
+}
+
+
+def switch_script(html):
+    found = re.search(r"<script>(/\* Studio export: the light and dark switch.*?)</script>", html, re.S)
+    return found.group(1) if found else None
+
+
+def test_css_is_read_only_where_it_is_css():
+    css = LOOKS["css/vars.css"]
+    assert [css[a:b].strip() for _, a, b in export._css_preludes(css)] == \
+        ["(prefers-color-scheme: dark) and (min-width: 600px)", "(prefers-color-scheme:light)"]
+    dark = export.force_css(css, "dark")
+    assert "@media (min-width:0px) and (min-width: 600px){:root{--bg:#000}}" in dark         # the rest of the condition is kept
+    assert "@supports (display:grid){@media (max-width:0px){.x{color:red}}}" in dark           # found inside another rule
+    assert "/* @media (prefers-color-scheme: dark){ a comment } */" in dark                    # a comment is not a rule
+    assert 'content:"@media (prefers-color-scheme: dark){"' in dark                            # nor is a string
+    assert "@media (max-width:0px) and (min-width: 600px)" in export.force_css(css, "light")
+    renamed = export.force_css('@import url("a.css") (prefers-color-scheme: dark);\n@import \'b.css\';\n.c{background:url(x/*y.png)}', "dark",
+                               lambda ref: ref.replace(".css", ".studio-dark.css") if ref == "a.css" else None)
+    assert renamed == '@import url("a.studio-dark.css") (min-width:0px);\n@import \'b.css\';\n.c{background:url(x/*y.png)}'
+    assert export._css_scheme(css) and not export._css_scheme("body{color:red}") and export._css_looks("p{color:light-dark(#000,#fff)}")
+    assert export._copy_ref("css/app.css?v=2#x", "dark") == "css/app.studio-dark.css?v=2#x"
+
+
+def test_a_page_with_two_looks_gets_the_switch_and_others_do_not(site, tmp_path):
+    make(site, LOOKS)
+    built = export.one_file(site, "themed.html", start="dark", key="studio-theme:abc")
+    assert built["theme"] == {"switch": True, "pages": 1, "reason": None}
+    script = switch_script(built["html"])
+    assert script and built["html"].count("window.__studioTheme = ") == 1
+    assert 'var START = "dark" , KEY = "studio-theme:abc";' in script
+    assert built["html"].index("<script>/* Studio export: the light and dark switch") < built["html"].index("<style")   # first in the head
+    assert "@media (prefers-color-scheme: dark) and (min-width: 600px)" in built["html"]     # the page's own rules are not rewritten
+    if shutil.which("node"):
+        source = tmp_path / "switch.js"
+        source.write_text(script, "utf-8")
+        done = subprocess.run(["node", "--check", str(source)], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+    # The size the dialog gives is the size of the file, whichever start is chosen.
+    told = export.one_file(site, "themed.html", build=False, key="studio-theme:abc")["bytes"]
+    assert {len(export.one_file(site, "themed.html", start=start, key="studio-theme:abc")["html"].encode()) for start in export.STARTS} == {told}
+    for page, reason in (("one-look.html", "one_look"), ("own.html", "own_switch")):
+        plain = export.one_file(site, page)
+        assert plain["theme"] == {"switch": False, "pages": 0, "reason": reason} and switch_script(plain["html"]) is None, page
+    for page in ("picture.html", "function.html", "asks.html", "deep/inner.html"):
+        assert export.one_file(site, page)["theme"]["switch"] is True, page
+
+
+def test_the_folder_gets_the_switch_and_prepared_copies_of_its_stylesheets(site, project):
+    make(site, LOOKS)
+    info = export.folder_info(site, project)
+    assert info["theme"] == {"switch": True, "pages": 5, "reason": None}
+    archive = folder(site, project)
+    names = archive.namelist()
+    copies = {"css/look.studio-light.css", "css/look.studio-dark.css", "css/vars.studio-light.css", "css/vars.studio-dark.css"}
+    assert {name for name in names if ".studio-" in name} == copies         # print.css has no such rule: no copies
+    assert info["files"] == len(names)
+    assert info["bytes"] == sum(archive.getinfo(name).file_size for name in names if name != "EXPORT-README.md")
+    dark = archive.read("css/look.studio-dark.css").decode()
+    assert '@import "vars.studio-dark.css";' in dark and 'url("../img/dot.png")' in dark       # its imports point at the copies
+    assert "@media (min-width:0px) and (min-width: 600px)" in archive.read("css/vars.studio-dark.css").decode()
+    assert "@media (max-width:0px) and (min-width: 600px)" in archive.read("css/vars.studio-light.css").decode()
+    assert archive.read("css/look.css").decode() == LOOKS["css/look.css"]                       # the stylesheet itself is untouched
+    page = archive.read("themed.html").decode()
+    assert switch_script(page) and f'KEY = "{export.theme_key(project)}"' in page
+    assert ('<link rel="stylesheet" href="css/look.css" data-studio-scheme="auto">'
+            '<script data-light="css/look.studio-light.css" data-dark="css/look.studio-dark.css">'
+            "window.__studioTheme&&window.__studioTheme.copies(document.currentScript)</script>") in page
+    assert '<link rel="stylesheet" href="css/print.css" media="print">' in page                 # left as it was
+    inner = archive.read("deep/inner.html").decode()        # the link's own media goes with each copy, forced for its look
+    assert 'href="../css/look.css?v=2" data-studio-scheme="auto" data-studio-media="screen and (prefers-color-scheme: dark)">' in inner
+    assert ('<script data-light="../css/look.studio-light.css?v=2" data-dark="../css/look.studio-dark.css?v=2" '
+            'data-media-light="screen and (max-width:0px)" data-media-dark="screen and (min-width:0px)">') in inner
+    for page in ("one-look.html", "own.html", "about.html"):
+        assert archive.read(page).decode() == (site / page).read_text("utf-8"), page            # a page without the switch is not changed
+    readme = archive.read("EXPORT-README.md").decode()
+    assert "## Light and dark" in readme and "*.studio-light.css" in readme and "device's own setting" in readme
+    # Where it starts goes into the page's script; the rest of the folder is the same.
+    export.folder_zip(site, project, site.parent / "dark.zip", "dark")
+    started = zipfile.ZipFile(site.parent / "dark.zip")
+    assert 'var START = "dark" ,' in started.read("themed.html").decode() and set(started.namelist()) == set(names)
+    assert "starts in the dark look" in started.read("EXPORT-README.md").decode()
+    # A copy's name that is already taken: that stylesheet is left alone, and nothing is overwritten.
+    make(site, {"css/look.studio-dark.css": "/* mine */"})
+    taken = folder(site, project)
+    assert taken.read("css/look.studio-dark.css").decode() == "/* mine */" and "css/look.studio-light.css" not in taken.namelist()
+    assert '<link rel="stylesheet" href="css/look.css">' in taken.read("themed.html").decode()
+    # An app's folder is the app's: nothing in it is changed.
+    make(site, {"studio.json": '{"run": "python3 server.py"}'})
+    app = export.folder_info(site, project)
+    assert app["theme"] == {"switch": False, "pages": 0, "reason": "app"}
+    assert folder(site, project).read("themed.html").decode() == LOOKS["themed.html"]
+
+
+async def test_the_routes_take_where_the_file_starts(client, site, project):
+    make(site, LOOKS)
+    pid = project["id"]
+    options = (await client.get(f"/api/projects/{pid}/export", params={"page": "themed.html"})).json()
+    assert options["html"]["theme"] == {"switch": True, "pages": 1, "reason": None}
+    assert options["folder"]["theme"] == {"switch": True, "pages": 5, "reason": None}
+    assert not {"plan", "start", "app", "sources"} & set(options["folder"])
+    page = await client.get(f"/api/projects/{pid}/export/page", params={"page": "themed.html", "start": "light"})
+    assert page.status_code == 200 and 'var START = "light",' in page.text and len(page.content) == options["html"]["bytes"]
+    assert f'KEY = "{export.theme_key(project)}"' in page.text and project["id"] not in page.text      # the project's id is not in the file
+    archive = await client.get(f"/api/projects/{pid}/export/folder", params={"start": "dark"})
+    assert 'var START = "dark" ,' in zipfile.ZipFile(io.BytesIO(archive.content)).read("themed.html").decode()
+    for route in ("page", "folder"):
+        refused = await client.get(f"/api/projects/{pid}/export/{route}", params={"start": "blue"})
+        assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_start", route
+    assert not list(Path(tempfile.gettempdir()).glob("studio2-export-*"))
+
+
+def test_the_switch_script_sits_after_the_charset_and_words_alone_are_not_two_looks(site):
+    make(site, {
+        "lead.html": '<!doctype html><html><head>\n<!-- a note -->\n<meta charset="utf-8">\n<title>T</title>'
+                     "<style>@media (prefers-color-scheme: dark){body{color:#eee}}</style></head><body>x</body></html>",
+        "late.html": "<!doctype html><html><head><title>T</title><style>@media (prefers-color-scheme: dark){body{color:#eee}}</style>"
+                     '<meta charset="utf-8"></head><body>x</body></html>',
+        "words.html": "<!doctype html><html><head></head><body><script>var note = 'prefers-color-scheme is a media feature';"
+                      "</script></body></html>",
+        "carries.html": "<!doctype html><html><head></head><body><script>var css = '@media (prefers-color-scheme: dark){b{}}';"
+                        "</script></body></html>"})
+    lead = export.one_file(site, "lead.html")["html"]
+    mark = "<script>/* Studio export: the light and dark switch"
+    # A browser looks for the charset in the first 1,024 bytes of a file: the script goes after it, before any style.
+    assert lead.index('<meta charset="utf-8">') < lead.index(mark) < lead.index("<title>") < lead.index("<style>")
+    late = export.one_file(site, "late.html")["html"]       # a charset that does not lead the head: the script stays first
+    assert late.index("<head>") < late.index(mark) < late.index("<title>")
+    # A charset written in a comment, or in the title's words, is not a tag: nothing is ever put inside either.
+    make(site, {"data.json": '{"n": 1}',
+                "noted.html": '<!doctype html><html><head><!-- was <meta charset="latin1"> --><title>About <meta charset=x> tags</title>'
+                              '<meta charset="utf-8"><style>@media (prefers-color-scheme: dark){body{color:#eee}}</style></head>'
+                              '<body><script>fetch("data.json")</script></body></html>'})
+    noted = export.one_file(site, "noted.html")["html"]
+    real = noted.index('<meta charset="utf-8">')
+    assert noted.index("-->") < noted.index("</title>") < real < noted.index("/* Studio export: the page's data files") \
+        and real < noted.index(mark) < noted.index("<style>")
+    assert '<!-- was <meta charset="latin1"> --><title>About <meta charset=x> tags</title><meta charset="utf-8">' in noted
+    assert export.one_file(site, "words.html")["theme"]["reason"] == "one_look"
+    assert export.one_file(site, "carries.html")["theme"]["switch"] is True
+
+
+def test_css_with_the_device_set_also_settles_color_scheme_and_conditional_imports(site):
+    css = (":root{color-scheme: light dark}.a{color-scheme:dark light !important}.b{color-scheme:light}"
+           "/* color-scheme: light dark */.c{--color-scheme: light dark}.d::after{content:'color-scheme: light dark'}")
+    assert export.force_css(css, "dark") == (
+        ":root{color-scheme: dark}.a{color-scheme:dark !important}.b{color-scheme:light}"
+        "/* color-scheme: light dark */.c{--color-scheme: light dark}.d::after{content:'color-scheme: light dark'}")
+    assert export.force_css(css, "light").startswith(":root{color-scheme: light}.a{color-scheme:light !important}")
+    # Inside brackets the value ends at the bracket: the copy's brackets stay as they were.
+    tested = "@supports (color-scheme: light dark){:root{color-scheme: light dark}}\n@container style(color-scheme: light dark){p{color:red}}\np{color:green}"
+    assert export.force_css(tested, "dark") == \
+        "@supports (color-scheme: dark){:root{color-scheme: dark}}\n@container style(color-scheme: dark){p{color:red}}\np{color:green}"
+    assert export.force_css(":root{color-scheme: var(--scheme)}.a{color-scheme: only light}", "dark") == \
+        ":root{color-scheme: var(--scheme)}.a{color-scheme: only light}"
+    # A stylesheet that only declares both looks (no rule for the setting) gives the page two looks all the same.
+    assert export._css_looks("body{color-scheme:light dark}") and not export._css_looks("/* color-scheme: light dark */body{color-scheme:light}")
+    # One file: imports are written as they always were; a later @import is never pushed behind a rule.
+    make(site, {"cond.html": '<!doctype html><html><head><link rel="stylesheet" href="css/main.css"></head><body>x</body></html>',
+                "css/main.css": '@import "night.css" (prefers-color-scheme: dark);\n@import url("https://fonts.example.org/f.css");\nbody{color:#111}\n',
+                "css/night.css": "body{color:#eee}\n"})
+    built = export.one_file(site, "cond.html")["html"]
+    assert '@import "night.css" (prefers-color-scheme: dark);\n@import url("https://fonts.example.org/f.css");' in built
+
+
+def test_the_folder_leaves_alone_what_it_cannot_read_or_must_not_touch(site, project, monkeypatch):
+    latin = b'<!doctype html><html><head><meta charset="windows-1252"><link rel="stylesheet" href="css/look.css"></head><body>Caf\xe9</body></html>'
+    crlf = b'<!doctype html>\r\n<html><head>\r\n<link rel="stylesheet" href="css/look.css">\r\n</head><body>x</body></html>\r\n'
+    make(site, {**LOOKS, "latin.html": latin, "crlf.html": crlf,
+                "css/odd.css": b"/* caf\xe9 */@media (prefers-color-scheme: dark){body{color:#eee}}",
+                "odd.html": '<!doctype html><html><head><link rel="stylesheet" href="css/odd.css"></head><body>x</body></html>',
+                "css/bare": "@media (prefers-color-scheme: dark){body{color:#eee}}",
+                "alt.html": '<!doctype html><html><head><link rel="alternate stylesheet" title="Night" href="css/look.css">'
+                            '<link rel="stylesheet" href="css/bare"><link rel="stylesheet" title="a>b" href="css/look.css">'
+                            "<style>@media (prefers-color-scheme: dark){b{color:#eee}}</style></head><body>x</body></html>"})
+    archive = folder(site, project)
+    assert archive.read("latin.html") == latin                       # not UTF-8: byte for byte, no switch
+    assert archive.read("odd.html").decode() == (site / "odd.html").read_text() and "css/odd.studio-dark.css" not in archive.namelist()
+    kept_lines = archive.read("crlf.html")                           # its own line ends are kept
+    assert kept_lines.count(b"\r\n") == crlf.count(b"\r\n") and kept_lines.endswith(b"\r\n</head><body>x</body></html>\r\n")
+    assert kept_lines.startswith(b"<!doctype html>\r\n<html><head>\n<script>") and b"window.__studioTheme" in kept_lines
+    alt = archive.read("alt.html").decode()
+    assert '<link rel="alternate stylesheet" title="Night" href="css/look.css"><link rel="stylesheet" href="css/bare">' in alt
+    assert '<link rel="stylesheet" title="a>b" href="css/look.css">' in alt and switch_script(alt)     # the page's own <style> has two looks
+    assert not [name for name in archive.namelist() if name.startswith("css/bare.")]                  # only a .css file gets copies
+    # A copy's name taken in another letter case counts as taken (the folder may be unpacked where case does not matter).
+    make(site, {"css/Look.Studio-Dark.css": "/* mine */"})
+    assert "css/look.studio-light.css" not in folder(site, project).namelist()
+    (site / "css/Look.Studio-Dark.css").unlink()
+    # Looking at many pages walks the project once, not once a page.
+    make(site, {f"many/page{n}.html": LOOKS["themed.html"].replace("css/", "../css/") for n in range(40)})
+    walks = []
+    real = export.kept
+    monkeypatch.setattr(export, "kept", lambda workspace: walks.append(1) or real(workspace))
+    assert export.folder_info(site, project)["theme"]["pages"] >= 40 and len(walks) <= 3
+
+
+def test_a_stylesheet_imported_in_a_style_becomes_a_link_in_the_folder(site, project):
+    make(site, {**LOOKS, "imports.html":
+                '<!doctype html><html><head><style>\n@import url(https://fonts.example.org/f.css);\n@import "css/look.css" screen;\n'
+                '@import "css/print.css";\n.z{color:#123}\n</style>'
+                '<style media="print">@import "css/look.css";</style>'
+                '<style>@import "css/print.css";\n@import "css/look.css" layer(base);</style></head><body>x</body></html>'})
+    page = folder(site, project).read("imports.html").decode()
+    # The imports up to the last one with copies become links, in the same order, right before the <style>.
+    assert ('<link rel="stylesheet" href="https://fonts.example.org/f.css">'
+            '<link rel="stylesheet" href="css/look.css" media="screen" data-studio-scheme="auto" data-studio-media="screen">'
+            '<script data-light="css/look.studio-light.css" data-dark="css/look.studio-dark.css" data-media-light="screen" '
+            'data-media-dark="screen">window.__studioTheme&&window.__studioTheme.copies(document.currentScript)</script>'
+            '<style>\n\n\n@import "css/print.css";\n.z{color:#123}\n</style>') in page
+    assert '<style media="print">@import "css/look.css";</style>' in page                       # a <style> with its own media is left
+    assert '<style>@import "css/print.css";\n@import "css/look.css" layer(base);</style>' in page   # layer(): cannot be a link
+    # Only imports that lead the <style> move: after a rule a browser ignores an @import, and after an
+    # `@layer a, b;` a link placed before the <style> would not mean the same. A comment before one is fine.
+    late = '<style>p{margin:0} @import "css/look.css";</style>'
+    layered = '<style>@layer base, theme;\n@import "css/look.css";</style>'
+    noted = '<style>/* the look */ @import "css/look.css";\nb{color:#111}</style>'
+    make(site, {"order.html": f"<!doctype html><html><head>{late}{layered}{noted}"
+                              "<style>@media (prefers-color-scheme: dark){b{color:#eee}}</style></head><body>x</body></html>",
+                "css/scheme.css": "body{color-scheme:light dark;background:light-dark(#fff,#000)}\n",
+                "scheme.html": '<!doctype html><html><head><link rel="stylesheet" href="css/scheme.css"></head><body>x</body></html>'})
+    archive = folder(site, project)
+    order = archive.read("order.html").decode()
+    assert late in order and layered in order and noted not in order
+    assert '<link rel="stylesheet" href="css/look.css" data-studio-scheme="auto"><script data-light=' in order \
+        and "<style>/* the look */ \nb{color:#111}</style>" in order and order.count('data-studio-scheme="auto"') == 1
+    # A stylesheet that only declares `color-scheme: light dark` gets copies too, each settled on its look.
+    assert archive.read("css/scheme.studio-dark.css").decode() == "body{color-scheme:dark;background:light-dark(#fff,#000)}\n"
+    assert 'href="css/scheme.css" data-studio-scheme="auto">' in archive.read("scheme.html").decode()
